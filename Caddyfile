@@ -25,6 +25,13 @@
 		-Server
 	}
 
+	# SSP-07: заголовки внутренней автопроверки (ssp_check.py -> bidder-go:8090
+	# напрямую, мимо Caddy) снаружи не принимаются: с ними биддер пропускает
+	# IP allowlist и токен партнёра, а утечка RTB_API_TOKEN не должна открывать
+	# endpoint любого SSP.
+	request_header -X-CentralDSP-Internal-Check
+	request_header -X-CentralDSP-Skip-Token
+
 	# Служебные ручки backend — только изнутри сети compose (scheduler, bidder-go,
 	# Prometheus, Alertmanager ходят на backend:8000 напрямую, мимо Caddy).
 	# Снаружи — 404, даже при утечке Bearer-токена. /api/health и /api/ready
@@ -87,6 +94,8 @@
 # 	request_body {
 # 		max_size 1MB
 # 	}
+# 	request_header -X-CentralDSP-Internal-Check
+# 	request_header -X-CentralDSP-Skip-Token
 # 	handle /rtb/* {
 # 		reverse_proxy bidder-go:8090
 # 	}
