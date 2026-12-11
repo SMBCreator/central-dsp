@@ -5,6 +5,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 
 import ad_market
+from adomain import effective_adomain
 from auth import current_user
 from business_day import normalize_spent_today
 from cache import reset_available
@@ -387,7 +388,7 @@ async def compute_diagnostics(pool, camp, *, assume_active: bool = False) -> dic
 
     # 5. Рекламодатель и баланс
     adv = await pool.fetchrow(
-        "SELECT name, status, balance, ad_market FROM advertisers WHERE id = $1", camp["advertiser_id"]
+        "SELECT name, status, balance, ad_market, domain FROM advertisers WHERE id = $1", camp["advertiser_id"]
     )
     adv_active = adv is not None and adv["status"] == "active"
     balance = float(adv["balance"]) if adv and adv["balance"] is not None else 0.0
@@ -450,6 +451,25 @@ async def compute_diagnostics(pool, camp, *, assume_active: bool = False) -> dic
             if cr_total == 0
             else f"Ни один креатив не одобрен ({cr_pending} на модерации). Дождитесь модерации."
         ),
+    )
+
+    # 7a. adomain (F-4): домен рекламодателя или registrable domain ссылки перехода.
+    # Тот же effective_adomain, что кладут в ставку оба биддера.
+    no_adomain = 0
+    if cr_approved:
+        adv_domain = adv.get("domain") if adv is not None else None
+        click_urls = await pool.fetch(
+            "SELECT click_url FROM creatives WHERE campaign_id = $1 AND status = 'approved'", campaign_id
+        )
+        no_adomain = sum(1 for r in click_urls if effective_adomain(adv_domain, r["click_url"]) is None)
+    add(
+        "adomain",
+        not no_adomain,
+        "blocker",
+        "Домен рекламодателя (adomain)",
+        "Домен для ставок определён" if not no_adomain
+        else (f"У {no_adomain} одобренных креатив(ов) не определить домен для ставок (adomain): "
+              "укажите домен рекламодателя или ссылку перехода http(s) на сайт рекламодателя."),
     )
 
     # 8. Цепочка ОРД подтверждена (ord_spec §7 D2) — блокер только для РФ-трафика:

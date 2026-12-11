@@ -16,6 +16,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 import domain_categories
 import fx
+from adomain import effective_adomain
 import geo_v2
 from db import get_pool
 from ord.service import feed_gate_sql
@@ -133,6 +134,8 @@ async def campaigns_feed(authorization: str | None = Header(default=None)):
                 d["frequency_caps"] = []
         # app_settings.value — JSONB; Go ждёт число или null (null = дефолт fx.py).
         d["fx_markup_percent"] = _num_or_none(d.get("fx_markup_percent"))
+        # F-4: Go кладёт в bid.adomain ровно это значение (паритет с rtb.py).
+        d["adomain"] = effective_adomain(d.get("adv_domain"), d.get("click_url"))
         out.append(d)
 
     owner_ids = list({c["owner_id"] for c in cands})

@@ -1670,9 +1670,14 @@ func feedImpTargeting(t *feed.Targeting) *targeting.ImpTargeting {
 	}
 }
 
+// admomains — bid.adomain ровно из фида (паритет с rtb.py, F-4). AdvDomain —
+// откат на время rolling deploy, пока старый backend не отдаёт поле adomain.
 func admomains(c *feed.Candidate) []string {
-	if c.AdvDomain != "" {
-		return []string{c.AdvDomain}
+	if d := strings.TrimSpace(c.ADomain); d != "" {
+		return []string{d}
+	}
+	if d := strings.TrimSpace(c.AdvDomain); d != "" {
+		return []string{d}
 	}
 	return nil
 }
