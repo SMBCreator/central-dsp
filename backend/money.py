@@ -30,7 +30,11 @@ def money(value) -> Decimal:
             raise ValueError(f"not a money value: {value!r}") from exc
     if not d.is_finite():
         raise ValueError(f"non-finite money value: {value!r}")
-    return d.quantize(_Q6, rounding=ROUND_HALF_UP)
+    try:
+        return d.quantize(_Q6, rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        # >= 1e22 не помещается в 28 цифр контекста с 6 знаками после точки.
+        raise ValueError(f"money value out of range: {value!r}") from exc
 
 
 def parse_money(value, default: Decimal = ZERO) -> Decimal:
