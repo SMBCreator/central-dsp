@@ -79,9 +79,16 @@
 		reverse_proxy frontend:3000
 	}
 
+	# SSP-09: Caddy скрывает только Cookie/Authorization; открытый токен SSP
+	# и внутренний секрет удаляем из access-лога явно (ключи канонизированы Go).
 	log {
 		output stdout
-		format json
+		format filter {
+			wrap json
+			request>headers>X-Centraldsp-Token delete
+			request>headers>X-Ssp-Token delete
+			request>headers>X-Centraldsp-Internal-Check delete
+		}
 	}
 }
 
