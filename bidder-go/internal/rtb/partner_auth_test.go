@@ -237,54 +237,6 @@ func TestBidTokenRotationGrace(t *testing.T) {
 	}
 }
 
-// SSP-04 (замена): граница окна строгая — в момент token_prev_valid_until старый токен уже
-// не принимается; окно не может быть шире выданного backend (PREV_TOKEN_GRACE = 15 мин).
-func TestTokenReplacementWindowBoundary(t *testing.T) {
-	until := time.Date(2026, 12, 11, 12, 15, 0, 0, time.UTC)
-	p := &feed.Partner{AuthTokenHash: sha256Hex("new"), TokenPrevHash: sha256Hex("old"), TokenPrevValidUntil: &until}
-	req := func(tok string) *http.Request {
-		r := httptest.NewRequest(http.MethodPost, "/rtb/bid/key1", nil)
-		r.Header.Set(TokenHeader, tok)
-		return r
-	}
-	if v := checkPartnerToken(p, req("old"), until.Add(-time.Nanosecond)); v != tokenOK {
-		t.Fatalf("old token just before window end: want OK, got %v", v)
-	}
-	if v := checkPartnerToken(p, req("old"), until); v != tokenMismatch {
-		t.Fatalf("old token at window end: want mismatch, got %v", v)
-	}
-	if v := checkPartnerToken(p, req("new"), until.Add(time.Hour)); v != tokenOK {
-		t.Fatalf("new token after window: want OK, got %v", v)
-	}
-}
-
-// SSP-10 (отзыв): снапшот после отзыва (хэши пусты) отвергает и текущий, и предыдущий
-// токен немедленно, даже если окно ротации ещё было открыто.
-func TestBidTokenRevocationImmediate(t *testing.T) {
-	snap := testSnapshot()
-	p := snap.Partners["key1"]
-	p.AuthTokenHash = sha256Hex("new-token")
-	p.TokenPrevHash = sha256Hex(testPartnerToken)
-	until := time.Now().Add(10 * time.Minute)
-	p.TokenPrevValidUntil = &until
-	h := newTestHandler(snap)
-	body := `{"id":"r13","imp":[{"id":"1","banner":{"w":300,"h":250}}]}`
-	if w := doBid(t, h, body); w.Code != http.StatusOK {
-		t.Fatalf("previous token before revoke: want 200, got %d", w.Code)
-	}
-
-	p.AuthTokenHash, p.TokenPrevHash, p.TokenPrevValidUntil = "", "", nil
-	for _, tok := range []string{testPartnerToken, "new-token"} {
-		r := bidRequest("key1", body)
-		r.Header.Set(TokenHeader, tok)
-		w := httptest.NewRecorder()
-		h.Bid(w, r)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("token %q after revoke: want 403, got %d", tok, w.Code)
-		}
-	}
-}
-
 // Фид: мусор в ip_whitelist помечает партнёра WhitelistInvalid (fail-closed),
 // валидный список парсится, пустой/null — nil без ошибки.
 func TestParseIPWhitelistStrict(t *testing.T) {

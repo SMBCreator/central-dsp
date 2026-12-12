@@ -54,7 +54,6 @@ from cache import (
 )
 import fx
 import rtb_compat
-from adomain import effective_adomain
 import url_macros
 from db import get_pool
 from money import clamp_clearing_price, cpm_to_cost
@@ -1416,7 +1415,7 @@ async def process_bid_request(
             "adm": adm,
             "crid": str(c["creative_id"]),
             "cid": str(c["campaign_id"]),
-            "adomain": [d] if (d := effective_adomain(c.get("adv_domain"), c.get("click_url"))) else [],
+            "adomain": [c["adv_domain"]] if c.get("adv_domain") else [],
             "w": c.get("width"),
             "h": c.get("height"),
         }

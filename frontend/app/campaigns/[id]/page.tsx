@@ -487,7 +487,6 @@ const CHECK_TAB: Record<string, TabKey> = {
   line_items: "groups",
   creatives: "creatives",
   ord_marking: "creatives",
-  adomain: "creatives",
   ord_chain: "settings",
   ad_market_geo: "groups",
   schedule: "settings",

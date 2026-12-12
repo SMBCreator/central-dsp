@@ -82,7 +82,7 @@ class _Env:
             cr = await conn.fetchval(
                 """INSERT INTO creatives (campaign_id, line_item_id, user_id, name, type, width, height,
                                           asset_url, click_url, status)
-                   VALUES ($1,$2,$3,'banner','banner',300,250,'http://a/i.png','https://shop.example.kz/','approved') RETURNING id""",
+                   VALUES ($1,$2,$3,'banner','banner',300,250,'http://a/i.png','http://x','approved') RETURNING id""",
                 camp, li, uid,
             )
             self.ids.update(li=str(li), cr=str(cr))

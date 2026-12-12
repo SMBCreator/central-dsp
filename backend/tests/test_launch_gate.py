@@ -22,8 +22,7 @@ class FakePool:
 
     def __init__(self, *, li_total=1, li_active=1, cr_total=1, cr_approved=1,
                  cr_pending=0, unmarked=0, targets_ru=True, blocked=0,
-                 adv=None, camp=None, click_urls=("https://adv.example/promo",)):
-        self.click_urls = click_urls
+                 adv=None, camp=None):
         self.li_total, self.li_active = li_total, li_active
         self.cr_total, self.cr_approved, self.cr_pending = cr_total, cr_approved, cr_pending
         self.unmarked, self.targets_ru, self.blocked = unmarked, targets_ru, blocked
@@ -52,12 +51,6 @@ class FakePool:
         if "FROM optimizer_blocks" in s:
             return self.blocked
         raise AssertionError(f"unexpected fetchval: {s}")
-
-    async def fetch(self, sql, *args):
-        s = " ".join(sql.split())
-        if s.startswith("SELECT click_url FROM creatives"):
-            return [{"click_url": u} for u in self.click_urls]
-        raise AssertionError(f"unexpected fetch: {s}")
 
     async def fetchrow(self, sql, *args):
         s = " ".join(sql.split())
@@ -132,36 +125,6 @@ def test_ord_marking_blocks_only_for_ru_traffic():
     assert {c["code"] for c in ru["launch_blockers"]} == {"ord_marking"}
     non_ru = _diag(FakePool(unmarked=1, targets_ru=False), _camp(), assume_active=True)
     assert non_ru["ready_to_launch"] is True
-
-
-def test_adomain_from_click_url_when_advertiser_domain_missing():
-    """F-4: домен рекламодателя не задан, но ссылка перехода даёт registrable domain — запуск разрешён."""
-    d = _diag(FakePool(click_urls=("https://www.shop.example.co.uk/p",)), _camp(), assume_active=True)
-    assert d["ready_to_launch"] is True
-
-
-def test_adomain_undeterminable_blocks_launch():
-    """F-4: ни домена рекламодателя, ни пригодной ссылки — блокер adomain (тот же effective_adomain, что в ставке)."""
-    pool = FakePool(click_urls=("https://good.example.ru/", "https://co.uk/", None, "javascript:void(0)"))
-    d = _diag(pool, _camp(), assume_active=True)
-    blockers = {c["code"]: c for c in d["launch_blockers"]}
-    assert set(blockers) == {"adomain"}
-    assert "У 3 одобренных" in str(blockers["adomain"])
-
-
-def test_adomain_advertiser_domain_covers_any_click_url():
-    pool = FakePool(adv={"name": "A", "status": "active", "balance": 1000, "domain": "brand.ru"},
-                    click_urls=(None, "https://co.uk/"))
-    assert _diag(pool, _camp(), assume_active=True)["ready_to_launch"] is True
-
-
-def test_patch_active_rejected_when_adomain_undeterminable(monkeypatch):
-    pool = FakePool(camp=_camp(), click_urls=("http://203.0.113.7/landing",))
-    with pytest.raises(HTTPException) as ei:
-        _patch_active(pool, monkeypatch)
-    assert ei.value.status_code == 409
-    assert [b["code"] for b in ei.value.detail["blockers"]] == ["adomain"]
-    assert pool.updated is None
 
 
 def test_daily_budget_exhausted_is_warning_not_blocker():
