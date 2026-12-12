@@ -3,25 +3,46 @@
     python ops/testing/selftest.py
 
 Проверяет, что сценарии ловят и хорошее, и плохое поведение: иначе зелёный отчёт ничего не доказывает.
+Каждый режим мока ломает ровно одно свойство; тест требует, чтобы сценарий это заметил (FAIL),
+а в режиме "ok" — PASS.
 """
 import json
 import os
 import sys
+import tempfile
 import threading
+import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import run_suite  # noqa: E402
 from report import CONFIG, FAIL, NOT_TESTED, PASS  # noqa: E402
-from scenarios import Ctx, s_auth, s_malformed, s_valid_bid  # noqa: E402
+from scenarios import (Ctx, s_auth, s_cross_partner, s_inactive_partner, s_internal_header,  # noqa: E402
+                       s_ip_allowlist, s_malformed, s_no_match, s_qps, s_valid_bid)
 
 TOKEN = "good-token"
+ERID = "TESTERID123"
+CRID = "cr-1"
+# Партнёры мока: key -> (token, роль). C на паузе, D с allowlist, E с qps_limit=3.
+PARTNERS = {"KEY": "good-token", "KEYB": "token-b", "KEYC": "token-c", "KEYD": "token-d", "KEYE": "token-e"}
+STAND = {"erid": ERID, "creative_id": CRID, "partners": {
+    "A": {"endpoint_key": "KEY", "token": "good-token", "status": "testing"},
+    "B": {"endpoint_key": "KEYB", "token": "token-b", "status": "testing"},
+    "C": {"endpoint_key": "KEYC", "token": "token-c", "status": "paused"},
+    "D": {"endpoint_key": "KEYD", "token": "token-d", "status": "testing", "ip_whitelist": ["198.51.100.7/32"]},
+    "E": {"endpoint_key": "KEYE", "token": "token-e", "status": "testing", "qps_limit": 3},
+}}
+# s_qps ждёт 2 с восстановления лимитера — гоняется только в тестах про SSP-08.
+ALL_SCENARIOS = (s_valid_bid, s_auth, s_malformed, s_cross_partner, s_inactive_partner, s_internal_header,
+                 s_ip_allowlist, s_no_match)
 
 
 def make_server(mode):
+    qps = {"sec": 0, "n": 0, "lock": threading.Lock()}
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -35,36 +56,58 @@ def make_server(mode):
 
         def do_POST(self):
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            if self.path != "/rtb/bid/KEY":
+            key = self.path.rsplit("/", 1)[-1]
+            if not self.path.startswith("/rtb/bid/") or key not in PARTNERS:
                 return self._send(404)
-            if self.headers.get("X-CentralDSP-Token") != TOKEN and mode != "no_auth":
+            if key == "KEYC" and mode != "paused_bids":
+                return self._send(404)
+            tok = self.headers.get("X-CentralDSP-Token")
+            internal = mode == "internal_bypass" and self.headers.get("X-CentralDSP-Internal-Check")
+            token_ok = tok == PARTNERS[key] or (mode == "cross_token" and tok in PARTNERS.values())
+            if not token_ok and mode != "no_auth" and not internal:
                 return self._send(403)
+            if key == "KEYD" and not (mode == "xff_bypass" and self.headers.get("X-Forwarded-For") == "198.51.100.7"):
+                return self._send(403)
+            if key == "KEYE" and mode != "no_qps":
+                with qps["lock"]:
+                    now = int(time.time())
+                    if qps["sec"] != now:
+                        qps["sec"], qps["n"] = now, 0
+                    qps["n"] += 1
+                    if qps["n"] > 3:
+                        return self._send(429)
             try:
                 req = json.loads(raw)
                 assert isinstance(req, dict) and isinstance(req["imp"], list) and req["imp"]
             except Exception:
                 return self._send(500 if mode == "500_on_garbage" else 400)
-            if mode == "no_bid":
+            banner = req["imp"][0].get("banner") or {}
+            if mode == "no_bid" or (banner.get("w") == 7 and mode != "bid_on_anything"):
                 return self._send(204)
-            nurl = "https://dsp.example.com/api/rtb/win?bid=abc&price=${AUCTION_PRICE}"
+            base = "https://dsp.example.com/api/api" if mode == "double_api" else "https://dsp.example.com/api"
+            nurl = f"{base}/rtb/win?bid=abc&price=${{AUCTION_PRICE}}"
             if mode == "internal_urls":
                 nurl = "http://backend:8000/api/rtb/win?bid=abc"
-            bid = {"id": "b1", "impid": req["imp"][0]["id"], "price": 2.5, "nurl": nurl,
-                   "adm": "<img src=\"https://dsp.example.com/api/rtb/imp?bid=abc\">"}
+            price = {"below_floor": 0.05, "inf_price": float("inf")}.get(mode, 2.5)
+            erid = "" if mode == "no_erid" else ERID
+            bid = {"id": "b1", "impid": req["imp"][0]["id"], "price": price, "nurl": nurl,
+                   "crid": "" if mode == "no_crid" else CRID, "adomain": ["example.com"],
+                   "adm": f"<img src=\"https://dsp.example.com/api/rtb/imp?bid=abc\"><span>erid: {erid}</span>",
+                   "ext": {"erid": erid} if erid else {}}
             rid = "WRONG" if mode == "bad_id" else req["id"]
-            self._send(200, {"id": rid, "cur": "RUB", "seatbid": [{"bid": [bid]}]})
+            self._send(200, {"id": rid, "cur": "RUB", "seatbid": [{"seat": "central-dsp", "bid": [bid]}]})
 
-    srv = HTTPServer(("127.0.0.1", 0), H)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
 
-def run(mode, token=TOKEN, key="KEY"):
+def run(mode, token=TOKEN, key="KEY", stand=STAND, scenarios=ALL_SCENARIOS):
     srv = make_server(mode)
     try:
-        ctx = Ctx(f"http://127.0.0.1:{srv.server_port}", key, token, "selftest", 2.0)
+        ctx = Ctx(f"http://127.0.0.1:{srv.server_port}", key, token, "selftest", 2.0, stand)
         res = {}
-        for s in (s_valid_bid, s_auth, s_malformed):
+        for s in scenarios:
             for r in s(ctx):
                 res[r.id] = r.status
         return res
@@ -76,13 +119,17 @@ def run(mode, token=TOKEN, key="KEY"):
 class SelfTest(unittest.TestCase):
     def test_healthy_dsp_passes(self):
         r = run("ok")
-        for i in ("SSP-01", "SSP-02", "RTB-01", "RTB-03", "RTB-04", "RTB-07", "RTB-08", "DEP-07"):
+        r.update(run("ok", scenarios=(s_qps,)))
+        for i in ("SSP-01", "SSP-02", "SSP-03", "SSP-05", "SSP-06", "SSP-07", "SSP-08", "RTB-01", "RTB-02",
+                  "RTB-03", "RTB-04", "RTB-07", "RTB-08", "DEP-07", "ORD-02"):
             self.assertEqual(r[i], PASS, i)
+        # Без согласованного контракта SSP RTB-09 не может быть PASS.
+        self.assertEqual(r["RTB-09"], NOT_TESTED)
 
     def test_no_bid_is_not_tested_not_pass(self):
         r = run("no_bid")
         self.assertEqual(r["SSP-01"], PASS)
-        for i in ("RTB-01", "RTB-07", "RTB-08", "DEP-07"):
+        for i in ("RTB-01", "RTB-07", "RTB-08", "DEP-07", "RTB-09", "ORD-02"):
             self.assertEqual(r[i], NOT_TESTED, i)
 
     def test_5xx_on_garbage_fails(self):
@@ -96,18 +143,67 @@ class SelfTest(unittest.TestCase):
     def test_internal_callback_urls_fail(self):
         self.assertEqual(run("internal_urls")["DEP-07"], FAIL)
 
+    def test_double_api_prefix_fails(self):
+        self.assertEqual(run("double_api")["DEP-07"], FAIL)
+
     def test_invalid_bid_response_fails(self):
         r = run("bad_id")
         self.assertEqual(r["RTB-01"], FAIL)
         self.assertEqual(r["DEP-07"], NOT_TESTED)
 
+    def test_price_below_floor_or_infinite_fails(self):
+        self.assertEqual(run("below_floor")["RTB-08"], FAIL)
+        self.assertEqual(run("inf_price")["RTB-08"], FAIL)
+
+    def test_missing_crid_fails_contract(self):
+        self.assertEqual(run("no_crid")["RTB-09"], FAIL)
+
+    def test_missing_erid_fails(self):
+        self.assertEqual(run("no_erid")["ORD-02"], FAIL)
+
+    def test_cross_partner_token_accepted_fails(self):
+        self.assertEqual(run("cross_token")["SSP-03"], FAIL)
+
+    def test_paused_partner_bidding_fails(self):
+        self.assertEqual(run("paused_bids")["SSP-05"], FAIL)
+
+    def test_internal_header_bypass_fails(self):
+        self.assertEqual(run("internal_bypass")["SSP-07"], FAIL)
+
+    def test_xff_spoof_bypass_fails(self):
+        self.assertEqual(run("xff_bypass")["SSP-06"], FAIL)
+
+    def test_bid_on_unmatched_request_fails(self):
+        self.assertEqual(run("bid_on_anything")["RTB-02"], FAIL)
+
+    def test_missing_qps_limit_fails(self):
+        self.assertEqual(run("no_qps", scenarios=(s_qps,))["SSP-08"], FAIL)
+
+    def test_without_stand_file_partner_scenarios_not_tested(self):
+        r = run("ok", stand={}, scenarios=ALL_SCENARIOS + (s_qps,))
+        for i in ("SSP-03", "SSP-05", "SSP-06", "SSP-08", "ORD-02"):
+            self.assertEqual(r[i], NOT_TESTED, i)
+
     def test_wrong_token_or_key_is_config_not_fail(self):
-        self.assertEqual(run("ok", token="bad")["SSP-01"], CONFIG)
-        self.assertEqual(run("ok", key="OTHER")["SSP-01"], CONFIG)
+        self.assertEqual(run("ok", token="bad", scenarios=(s_valid_bid,))["SSP-01"], CONFIG)
+        self.assertEqual(run("ok", key="OTHER", scenarios=(s_valid_bid,))["SSP-01"], CONFIG)
 
     def test_unreachable_host_is_config(self):
         ctx = Ctx("http://127.0.0.1:1", "KEY", TOKEN, "selftest", 0.5)
         self.assertTrue(all(r.status == CONFIG for r in s_valid_bid(ctx)))
+
+    def test_secret_scan(self):
+        with tempfile.TemporaryDirectory() as d:
+            clean, leaky = Path(d, "clean.log"), Path(d, "leaky.log")
+            clean.write_text("bid ok\n")
+            leaky.write_text("header X-CentralDSP-Token: good-token-0123\n")
+            secrets_ = {"good-token-0123"}
+            self.assertEqual(run_suite.scan_for_secrets([], secrets_).status, NOT_TESTED)
+            self.assertEqual(run_suite.scan_for_secrets([str(clean)], secrets_).status, PASS)
+            res = run_suite.scan_for_secrets([str(clean), str(leaky)], secrets_)
+            self.assertEqual(res.status, FAIL)
+            self.assertNotIn("good-token-0123", res.detail)
+            self.assertEqual(run_suite.scan_for_secrets([str(Path(d, "missing"))], secrets_).status, CONFIG)
 
     def test_guards_block_without_test_mode_and_wrong_host(self):
         args = ["--base-url", "http://127.0.0.1:9", "--endpoint-key", "K", "--token", "t",
@@ -119,6 +215,21 @@ class SelfTest(unittest.TestCase):
             bad = ["--base-url", "https://prod.example.com", "--endpoint-key", "K", "--token", "t",
                    "--allow-host", "stage.example.com"]
             self.assertEqual(run_suite.main(bad), 2)
+        finally:
+            os.environ.pop("CENTRALDSP_TEST_MODE", None)
+
+    def test_seed_guards(self):
+        import seed_stand
+        os.environ.pop("CENTRALDSP_TEST_MODE", None)
+        self.assertEqual(seed_stand.main(["--api-url", "http://127.0.0.1:9", "--allow-host", "127.0.0.1",
+                                          "--out", "/tmp/x.json"]), 2)
+        os.environ["CENTRALDSP_TEST_MODE"] = "1"
+        try:
+            self.assertEqual(seed_stand.main(["--api-url", "https://prod.example.com", "--allow-host", "stage",
+                                              "--out", "/tmp/x.json"]), 2)
+            inside = str(Path(__file__).resolve().parent / "stand.json")
+            self.assertEqual(seed_stand.main(["--api-url", "http://127.0.0.1:9", "--allow-host", "127.0.0.1",
+                                              "--out", inside]), 2)
         finally:
             os.environ.pop("CENTRALDSP_TEST_MODE", None)
 

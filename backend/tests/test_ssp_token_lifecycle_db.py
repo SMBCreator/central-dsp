@@ -212,6 +212,92 @@ def test_token_lifecycle_and_whitelist_validation(env):
     asyncio.run(scenario())
 
 
+async def _active_partner(c, conn, name: str) -> tuple[str, str, str]:
+    r = await c.post("/supply-partners", json={"name": name})
+    pid, ek = r.json()["id"], r.json()["endpoint_key"]
+    tok = (await c.post(f"/supply-partners/{pid}/token")).json()["token"]
+    assert (await c.patch(f"/supply-partners/{pid}", json={"status": "active"})).status_code == 200
+    return pid, ek, tok
+
+
+def test_ssp04_token_replacement_old_token_lives_at_most_documented_window(env):
+    """SSP-04 (замена токена): новый работает сразу; старый — не дольше задокументированного
+    окна PREV_TOKEN_GRACE = 15 мин (docs/runbooks/ssp_onboarding.md, «Окно ротации токена»);
+    повторная ротация не продлевает жизнь ещё более старого токена."""
+    assert ssp_tokens.PREV_TOKEN_GRACE == timedelta(minutes=15), "окно изменилось: обновите docs и критерий SSP-04"
+
+    async def scenario():
+        conn = await asyncpg.connect(DATABASE_URL)
+        admin = await _admin(conn)
+        try:
+            async with _client(admin) as c:
+                pid, ek, tok1 = await _active_partner(c, conn, "SSP rotate")
+                tok2 = (await c.post(f"/supply-partners/{pid}/token")).json()["token"]
+                left = await conn.fetchval(
+                    "SELECT token_prev_valid_until - now() FROM supply_partners WHERE id = $1", pid
+                )
+                assert timedelta(0) < left <= ssp_tokens.PREV_TOKEN_GRACE
+                assert await _bid(ek, tok2) == 200
+                assert await _bid(ek, tok1) == 200
+
+                # Граница окна: в момент истечения старый уже отвергнут, новый работает.
+                await conn.execute("UPDATE supply_partners SET token_prev_valid_until = now() WHERE id = $1", pid)
+                assert await _bid(ek, tok1) == 403
+                assert await _bid(ek, tok2) == 200
+
+                # Двойная ротация: tok2 уходит в окно, tok1 не возвращается.
+                tok3 = (await c.post(f"/supply-partners/{pid}/token")).json()["token"]
+                assert await _bid(ek, tok3) == 200
+                assert await _bid(ek, tok2) == 200
+                assert await _bid(ek, tok1) == 403
+        finally:
+            await conn.execute("DELETE FROM supply_partners WHERE user_id = $1", admin["id"])
+            await conn.execute("DELETE FROM users WHERE id = $1", admin["id"])
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+def test_ssp10_token_revocation_is_immediate(env, monkeypatch):
+    """SSP-10 (отзыв): сразу после DELETE /token отвергаются и текущий токен, и предыдущий
+    в открытом окне ротации; партнёр уходит из фида; Go-биддер просят перечитать фид."""
+    reloads = []
+
+    async def _record(client=None):
+        reloads.append(1)
+        return True
+
+    monkeypatch.setattr(ssp_check, "request_feed_reload", _record)
+
+    async def scenario():
+        conn = await asyncpg.connect(DATABASE_URL)
+        admin = await _admin(conn)
+        try:
+            async with _client(admin) as c:
+                pid, ek, tok1 = await _active_partner(c, conn, "SSP revoke")
+                tok2 = (await c.post(f"/supply-partners/{pid}/token")).json()["token"]
+                assert await _bid(ek, tok1) == 200  # окно ротации открыто
+                reloads.clear()
+
+                assert (await c.delete(f"/supply-partners/{pid}/token")).status_code == 204
+                assert reloads, "отзыв должен запросить перечитывание фида биддером"
+                # paused -> партнёр не обслуживается (404); ставок нет ни с одним токеном
+                assert await _bid(ek, tok2) in (403, 404)
+                assert await _bid(ek, tok1) in (403, 404)
+                r = await c.get("/rtb-feed/partners", headers={"Authorization": "Bearer feed-token-test"})
+                assert all(x["endpoint_key"] != ek for x in r.json()["partners"])
+                # даже если статус вернуть в active, без хэшей — 403 (fail-closed)
+                await conn.execute("UPDATE supply_partners SET status = 'active' WHERE id = $1", pid)
+                assert await _bid(ek, tok2) == 403
+                assert await _bid(ek, tok1) == 403
+        finally:
+            await conn.execute("DELETE FROM supply_partners WHERE user_id = $1", admin["id"])
+            await conn.execute("DELETE FROM users WHERE id = $1", admin["id"])
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
 def test_migration_039_pauses_serving_partners_without_token(env):
     """Бэкфилл миграции: партнёр в testing/active без хэша уже переведён в paused.
     Проверяем идемпотентно повторным выполнением UPDATE из миграции."""

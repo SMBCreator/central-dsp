@@ -12,6 +12,7 @@
 Exit: 0 PASS, 1 FAIL, 2 CONFIG (аргументы/окружение/guard), 3 NOT TESTED.
 """
 import argparse
+import json
 import os
 import re
 import sys
@@ -22,7 +23,7 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from report import EXIT_CODES, NOT_TESTED, Result, dump, overall  # noqa: E402
+from report import CONFIG, EXIT_CODES, FAIL, NOT_TESTED, PASS, Result, dump, overall  # noqa: E402
 from scenarios import IMPLEMENTED_IDS, SCENARIOS, Ctx  # noqa: E402
 
 ROW = re.compile(r"^\| ([A-Z]+-\d+) \| (.*?) \| (.*?) \| (.*?) \| (P[012]) \| (\S+) \|\s*$")
@@ -38,10 +39,31 @@ def audit_ids(path):
     return ids
 
 
+def scan_for_secrets(paths, secrets_):
+    """SSP-09: ни один токен партнёра не встречается в переданных логах/артефактах.
+    Совпадения не печатаются (печать токена сама была бы утечкой) — только файл и счётчик."""
+    if not paths:
+        return Result("SSP-09", NOT_TESTED, "не переданы --scan-file (логи bidder/backend/Caddy, артефакты)")
+    hits, scanned = {}, 0
+    for path in paths:
+        try:
+            data = Path(path).read_bytes()
+        except OSError as e:
+            return Result("SSP-09", CONFIG, f"не читается {path}: {e.strerror}")
+        scanned += len(data)
+        n = sum(data.count(s.encode()) for s in secrets_)
+        if n:
+            hits[path] = n
+    ev = {"files": len(paths), "bytes": scanned, "hits": hits}
+    if hits:
+        return Result("SSP-09", FAIL, f"токены найдены: {hits}", ev)
+    return Result("SSP-09", PASS, f"0 совпадений {len(secrets_)} токенов в {len(paths)} файлах ({scanned} байт)", ev)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--base-url", required=True)
-    p.add_argument("--endpoint-key", required=True)
+    p.add_argument("--endpoint-key", default="")
     p.add_argument("--token", default=os.environ.get("CDSP_TEST_TOKEN", ""))
     p.add_argument("--allow-host", action="append", default=[], help="разрешённый хост цели (можно несколько)")
     p.add_argument("--run-id", default=time.strftime("%Y%m%d%H%M%S"))
@@ -49,7 +71,23 @@ def main(argv=None):
     p.add_argument("--json-out")
     p.add_argument("--timeout", type=float, default=5.0)
     p.add_argument("--strict", action="store_true", help="учитывать непокрытые аудитом пункты в итоговом коде выхода")
+    p.add_argument("--stand-file", help="JSON от seed_stand.py: партнёры B..E, erid; --endpoint-key/--token по умолчанию из A")
+    p.add_argument("--scan-file", action="append", default=[],
+                   help="лог/артефакт для SSP-09: в нём не должно быть ни одного токена партнёра (можно несколько)")
     a = p.parse_args(argv)
+    stand = {}
+    if a.stand_file:
+        try:
+            stand = json.loads(Path(a.stand_file).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"не читается --stand-file: {e}", file=sys.stderr)
+            return EXIT_CODES["CONFIG"]
+        pa = (stand.get("partners") or {}).get("A") or {}
+        a.endpoint_key = a.endpoint_key or pa.get("endpoint_key", "")
+        a.token = a.token or pa.get("token", "")
+    if not a.endpoint_key:
+        print("нужен --endpoint-key или --stand-file", file=sys.stderr)
+        return EXIT_CODES["CONFIG"]
 
     if os.environ.get("CENTRALDSP_TEST_MODE") != "1":
         print("guard: задайте CENTRALDSP_TEST_MODE=1 (подтверждение, что цель - тестовое окружение)", file=sys.stderr)
@@ -65,10 +103,12 @@ def main(argv=None):
         print(f"не найден файл аудита: {a.audit_file}", file=sys.stderr)
         return EXIT_CODES["CONFIG"]
 
-    ctx = Ctx(a.base_url, a.endpoint_key, a.token, a.run_id, a.timeout)
+    ctx = Ctx(a.base_url, a.endpoint_key, a.token, a.run_id, a.timeout, stand)
     results = []
     for scenario in SCENARIOS:
         results.extend(scenario(ctx))
+    secrets_ = {a.token} | {p.get("token", "") for p in (stand.get("partners") or {}).values()}
+    results.append(scan_for_secrets(a.scan_file, {s for s in secrets_ if len(s) >= 8}))
 
     known = dict(audit_ids(a.audit_file))
     unknown = [r.id for r in results if r.id not in known]

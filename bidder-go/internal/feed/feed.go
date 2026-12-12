@@ -56,6 +56,9 @@ type Candidate struct {
 	AdvertiserID string          `json:"advertiser_id"`
 	BidShading   bool            `json:"bid_shading"`
 	AdvDomain    string          `json:"adv_domain"`
+	// ADomain — готовый bid.adomain от backend (adomain.effective_adomain, F-4):
+	// домен рекламодателя или eTLD+1 ссылки перехода. Пусто — не определён.
+	ADomain string `json:"adomain"`
 	// Audit R-03: настройки кабинета, которые Python применяет на hot path.
 	// Objective — clicks | traffic | conversions | ctr (value-based pCTR-множитель
 	// только для traffic/conversions); CleanTrafficOnly — не биддить на домены

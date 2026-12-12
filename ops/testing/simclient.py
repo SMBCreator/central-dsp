@@ -1,6 +1,7 @@
 """Минимальный HTTP-клиент и генератор OpenRTB-запросов для имитатора SSP (только stdlib)."""
 import ipaddress
 import json
+import math
 import re
 import urllib.error
 import urllib.request
@@ -52,7 +53,7 @@ def validate_bid_response(req, body):
         return "empty seatbid on HTTP 200"
     if req.get("cur") and resp.get("cur") not in req["cur"]:
         return f"cur {resp.get('cur')!r} not accepted by request"
-    imp_ids = {i["id"] for i in req["imp"]}
+    imps = {i["id"]: i for i in req["imp"]}
     for sb in seatbids:
         bids = sb.get("bid") if isinstance(sb, dict) else None
         if not isinstance(bids, list) or not bids:
@@ -60,14 +61,41 @@ def validate_bid_response(req, body):
         for b in bids:
             if not isinstance(b, dict) or not b.get("id"):
                 return "bid without id"
-            if b.get("impid") not in imp_ids:
+            if b.get("impid") not in imps:
                 return f"bid.impid {b.get('impid')!r} not in request"
             price = b.get("price")
-            if not isinstance(price, (int, float)) or isinstance(price, bool) or not price > 0:
+            if (not isinstance(price, (int, float)) or isinstance(price, bool) or not math.isfinite(price)
+                    or not price > 0):
                 return f"bid.price invalid: {price!r}"
+            imp = imps[b["impid"]]
+            floor = imp.get("bidfloor") or 0
+            floor_cur = imp.get("bidfloorcur") or (req.get("cur") or ["USD"])[0]
+            # Floor сравним только в одной валюте; иначе нужен курс DSP, его здесь нет.
+            if floor and floor_cur == resp.get("cur") and price < floor:
+                return f"bid.price {price} below bidfloor {floor} {floor_cur}"
             if not b.get("adm") and not b.get("nurl"):
                 return "bid without adm and nurl"
     return None
+
+
+def contract_observations(resp):
+    """RTB-09: (ошибки, замечания) по crid/seat/adomain/adm. Ошибки — структурный брак,
+    замечания — то, что может нарушать контракт конкретного SSP (контракт не задан)."""
+    errors, notes = [], []
+    for sb in resp.get("seatbid", []):
+        if not sb.get("seat"):
+            notes.append("seatbid.seat пуст")
+        for b in sb.get("bid", []):
+            if not isinstance(b.get("crid"), str) or not b["crid"]:
+                errors.append(f"bid {b.get('id')}: нет crid")
+            if not b.get("adm"):
+                errors.append(f"bid {b.get('id')}: нет adm")
+            ad = b.get("adomain")
+            if ad is None:
+                notes.append(f"bid {b.get('id')}: нет adomain")
+            elif not isinstance(ad, list) or not all(isinstance(d, str) and "." in d and "/" not in d for d in ad):
+                errors.append(f"bid {b.get('id')}: adomain не список доменов: {ad!r}")
+    return errors, notes
 
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>\\]+")
@@ -104,4 +132,7 @@ def public_url_problem(url):
             return f"имя без домена (похоже на Docker-сервис): {host}"
     if p.port in (8000, 8090, 3000, 5432, 6379):
         return f"внутренний порт в публичной ссылке: {p.port}"
+    # Двойной префикс (EVENT_BASE_URL с /api) или пустой сегмент: хост верный, но маршрут 404.
+    if "/api/api/" in p.path or "//" in p.path:
+        return f"битый путь (двойной префикс/пустой сегмент): {p.path}"
     return None

@@ -34,12 +34,30 @@ CENTRALDSP_TEST_MODE=1 python ops/testing/run_suite.py \
 - Мусорные запросы (RTB-03, RTB-04) идут на endpoint партнёра; используйте тестового партнёра.
 - Опасные проверки (нагрузка, сбои, `test=0`) здесь не реализованы и допускаются только на изолированном стенде.
 
+## Засев тестового стенда
+
+`seed_stand.py` создаёт через API (dev-стенд, mock-ОРД) рекламодателя с пополнением через ledger,
+кампанию с цепочкой ОРД, одобренный креатив 300x250 с erid и партнёров A..E (C на паузе, D с IP allowlist
+198.51.100.7, E с qps_limit=3). Все имена с меткой `cdsp-test <run_id>`. Токены пишутся только в `--out`
+(вне репозитория, права 0600).
+
+```bash
+CENTRALDSP_TEST_MODE=1 python ops/testing/seed_stand.py --api-url http://127.0.0.1:18000 \
+  --allow-host 127.0.0.1 --out /tmp/cdsp-stand.json
+CENTRALDSP_TEST_MODE=1 python ops/testing/run_suite.py --base-url https://STAGE_HOST --allow-host STAGE_HOST \
+  --stand-file /tmp/cdsp-stand.json --scan-file /path/caddy.log --scan-file /path/bidder.log --json-out /tmp/report.json
+```
+
+`--base-url` должен указывать на публичный вход (Caddy): SSP-06/07 проверяют поведение прокси.
+
 ## Что покрыто сейчас
 
-SSP-01, SSP-02, RTB-01, RTB-03, RTB-04, RTB-07, RTB-08, DEP-07.
+SSP-01, SSP-02, SSP-03, SSP-05, SSP-06, SSP-07, SSP-08 (всплеск 20 запросов, не нагрузка), SSP-09 (`--scan-file`),
+RTB-01, RTB-02, RTB-03, RTB-04, RTB-07, RTB-08 (включая floor и конечность цены), RTB-09 (только структура,
+PASS не ставится без контракта SSP), DEP-07 (схема, хост, порт, двойной `/api/api/`), ORD-02 (erid из БД в ответе).
 
 Если у партнёра нет подходящей тестовой кампании (ответ 204), RTB-01/07/08 и DEP-07 получают
-`NOT TESTED`, а не `PASS`. Создайте активную кампанию с одобренным креативом 300x250, гео RUS, валюта RUB.
+`NOT TESTED`, а не `PASS`. Без `--stand-file` сценарии SSP-03/05/06/08 и ORD-02 дают `NOT TESTED`.
 Остальные пункты аудита без автоматизации отмечаются как `NOT TESTED`; флаг `--strict` включает их в итоговый код выхода.
 
 ## Коды выхода
