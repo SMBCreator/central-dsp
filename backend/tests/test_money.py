@@ -23,7 +23,15 @@ class TestMoney:
             with pytest.raises(ValueError):
                 money(bad)
 
+    def test_rejects_values_beyond_decimal_precision(self):
+        # MON-08: quantize до 6 знаков переполняет контекст (28 цифр) с 1e22;
+        # контракт money() — ValueError, а не decimal.InvalidOperation.
+        for bad in ("1e22", "1e308", 1e300, Decimal("9" * 30)):
+            with pytest.raises(ValueError):
+                money(bad)
+
     def test_parse_money_lenient(self):
+        assert parse_money("1e308") == ZERO
         assert parse_money("junk") == ZERO
         assert parse_money(None, default=Decimal(5)) == Decimal(5)
         assert parse_money("2.5") == Decimal("2.5")
@@ -51,6 +59,11 @@ class TestClampClearingPrice:
     def test_above_bid_clamped(self):
         # SSP cannot make us pay more than we bid
         assert clamp_clearing_price("999999", self.BID) == self.BID
+
+    def test_astronomical_price_clamped_not_crash(self):
+        # MON-08: ${AUCTION_PRICE}=1e22+ раньше давал 500 в /rtb/win и /rtb/burl.
+        for huge in ("1e22", "1e308", 1e300):
+            assert clamp_clearing_price(huge, self.BID) == self.BID
 
     def test_missing_falls_back_to_bid(self):
         assert clamp_clearing_price(None, self.BID) == self.BID
