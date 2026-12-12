@@ -39,10 +39,16 @@ jobs:
           pip install pytest pytest-asyncio httpx "fakeredis[lua]" pyyaml
       # requirements.lock должен соответствовать pyproject.toml: расхождение =
       # образ собирается не из того, что объявлено (C6). Сравниваем без hash-строк.
+      # Резолвим, отталкиваясь от уже зафиксированных версий (копия lock как -o:
+      # uv сохраняет пины, если они допустимы). Падает, если: в lock нет пакета,
+      # нужного по pyproject; в lock лишний пакет; пин нарушает ограничение
+      # pyproject. Выход новой версии на PyPI проверку НЕ роняет: обновления —
+      # отдельным PR (--upgrade-package), уязвимости ловит pip-audit в security.
       - name: requirements.lock in sync with pyproject.toml
         working-directory: backend
         run: |
           pip install -q uv
+          cp requirements.lock /tmp/requirements.lock
           uv pip compile pyproject.toml --python-version 3.12 --python-platform linux --generate-hashes --no-header -q -o /tmp/requirements.lock
           if ! diff <(grep -vE '^\s*(#|--hash)' requirements.lock) <(grep -vE '^\s*(#|--hash)' /tmp/requirements.lock); then
             echo "::error::backend/requirements.lock is out of date; regenerate per its header comment"; exit 1
