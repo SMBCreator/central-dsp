@@ -33,7 +33,7 @@ import ssp_tokens
 import geo_v2
 from country_codes import normalize_country
 from billing_core import bill_win
-from business_day import business_date_str, even_pacing_budget
+from business_day import business_date, business_date_str, even_pacing_budget
 from audiences import check_audiences, store_clid_bridge
 from shading import get_factor as shading_get_factor, should_shade
 from cache import (
@@ -1052,8 +1052,8 @@ async def process_bid_request(
                fxs.value AS fx_markup_percent
         FROM line_items li
         JOIN campaigns c ON c.id = li.campaign_id AND c.status = 'active'
-             AND (c.start_date IS NULL OR c.start_date <= CURRENT_DATE)
-             AND (c.end_date IS NULL OR c.end_date >= CURRENT_DATE)
+             AND (c.start_date IS NULL OR c.start_date <= $1::date)
+             AND (c.end_date IS NULL OR c.end_date >= $1::date)
              AND (c.total_budget <= 0 OR c.spent_total < c.total_budget)
         JOIN advertisers adv ON adv.id = c.advertiser_id AND adv.status = 'active' AND adv.balance > 0
         JOIN creatives cr ON cr.campaign_id = c.id AND cr.status = 'approved'
@@ -1062,7 +1062,8 @@ async def process_bid_request(
         LEFT JOIN app_settings fxs ON fxs.user_id = li.user_id AND fxs.key = 'fx_markup_percent'
         WHERE li.status = 'active' AND li.bid_price > 0
         {feed_gate_sql()}
-        """
+        """,
+        business_date(),
         )
         _cache_put("candidates", candidates)
     if not candidates:

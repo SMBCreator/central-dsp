@@ -202,6 +202,10 @@ JSON: `bid_id`, `imp_id`, `campaign_id`, `line_item_id`, `creative_id`,
 (0/1). Python-биддер пишет тот же набор — поведение win-notice не зависит от
 того, какой биддер ответил (`test_python_bidmeta_writer_matches_go_bidmeta`).
 
+### 2.3 Окно кампании по датам (`campaigns.start_date` / `end_date`)
+
+Даты кампании типа `DATE` (гранулярность - день) и считаются по **бизнес-дню Europe/Moscow**, как суточные бюджеты и счётчики (`backend/business_day.py`, переменная `BUSINESS_TZ`): кампания начинает показ в 00:00 МСК дня `start_date` и перестаёт в 00:00 МСК следующего за `end_date` дня (включительно). Выборка кандидатов (`/rtb-feed/campaigns` для Go и Python-референс в `routers/rtb.py`) получает дату параметром из `business_day.business_date()`, а не `CURRENT_DATE` БД (UTC): до audit F-11 в окне 00:00-03:00 МСК кампания стартовала на 3 ч позже и показывалась ещё 3 ч после `end_date`. Распространение в Go - обычным циклом обновления фида (до 30 с).
+
 ## 3. Кто пишет `stats_hourly`
 
 | Колонка | Писатель | Триггер |
