@@ -1,0 +1,152 @@
+name: Stand (compose, 2 replicas bidder-go)
+
+# Задача 5 плана аудита (docs/audit/pre_ssp_test_audit.md): GitHub Actions как изолированный стенд.
+# Поднимает полный compose-стек ИЗ ИСХОДНИКОВ с двумя репликами bidder-go и гоняет
+# проверки, которые нельзя выполнить в песочнице без Docker:
+#   - DNS-резолв имени `bidder-go` во все реплики (F-8, SSP-10): ops/testing/stand_revoke.py;
+#   - деньги и callback'и на test=0 с искусственными деньгами: ops/testing/stand_events.py;
+#   - selftest самих проверок.
+# Без секретов (все значения в ops/tests/stand.env фиктивные), без запросов к внешним хостам:
+# трафик только на 127.0.0.1 раннера. Нагрузка (N) и аварии (O) здесь НЕ запускаются.
+# Отчёты (JSON, логи compose) сохраняются артефактом; токены партнёров в артефакт не попадают.
+# Пройденное здесь = 🟡 (стенд Actions не целевой стенд); ✅ ставит только владелец.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/stand.yml"
+      - "ops/testing/**"
+      - "ops/tests/stand.env"
+      - "ops/tests/compose.ci-stand.yml"
+      - "backend/**"
+      - "bidder-go/**"
+      - "compose.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stand-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stand:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COMPOSE_PROJECT_NAME: centraldsp-ci-stand-${{ github.run_id }}
+      COMPOSE_FILE: compose.yml:ops/tests/compose.ci-stand.yml
+      COMPOSE_ENV_FILES: ops/tests/stand.env
+      STAND_RUN_ID: ci${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: "Guard (изолированный проект, не production)"
+        run: |
+          case "$COMPOSE_PROJECT_NAME" in centraldsp-ci-stand-*) ;; *) echo "::error::project name must start with centraldsp-ci-stand-"; exit 1 ;; esac
+          test ! -e .env || { echo "::error::.env must not exist on the stand"; exit 1; }
+          mkdir -p /tmp/stand-reports /tmp/stand-private
+          chmod 700 /tmp/stand-private
+      - name: "Install scripts dependencies (hash-locked, как в job backend)"
+        run: |
+          pip install --require-hashes --no-deps --only-binary=:all: -r backend/requirements.lock
+      - name: "Selftest набора проверок"
+        run: python ops/testing/selftest.py 2>&1 | tee /tmp/stand-reports/selftest.log
+      - name: "Build and start stack (--scale bidder-go=2)"
+        id: up
+        run: |
+          docker compose up -d --build --wait --wait-timeout 300 --scale bidder-go=2 postgres redis backend scheduler bidder-go
+          docker compose ps
+      - name: "Реплики bidder-go и DNS-резолв имени из backend"
+        if: steps.up.outcome == 'success'
+        run: |
+          n="$(docker compose ps -q bidder-go | wc -l)"
+          echo "bidder-go replicas: $n"
+          test "$n" = 2
+          docker compose exec -T backend python - <<'PY' | tee /tmp/stand-reports/dns.txt
+          import socket, sys
+          addrs = sorted({i[4][0] for i in socket.getaddrinfo("bidder-go", 8090, type=socket.SOCK_STREAM)})
+          print("bidder-go ->", addrs)
+          sys.exit(0 if len(addrs) == 2 else 1)
+          PY
+      - name: "Засев стенда (seed_stand.py)"
+        id: seed
+        if: steps.up.outcome == 'success'
+        run: |
+          CENTRALDSP_TEST_MODE=1 python ops/testing/seed_stand.py \
+            --api-url http://127.0.0.1:18000 --allow-host 127.0.0.1 \
+            --run-id "$STAND_RUN_ID" --out /tmp/stand-private/stand.json
+      - name: "SSP-10, отзыв токена на двух репликах (stand_revoke.py, DNS-резолв реплик)"
+        if: always() && steps.seed.outcome == 'success'
+        run: |
+          CENTRALDSP_TEST_MODE=1 python ops/testing/stand_revoke.py \
+            --api-url http://127.0.0.1:18000 \
+            --bidder http://127.0.0.1:18090 --bidder http://127.0.0.1:18091 \
+            --run-id "${STAND_RUN_ID}r" \
+            --admin-email "stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" \
+            --admin-password 'Stand-Seed-Pass-2026!' \
+            --json-out /tmp/stand-reports/ssp10-revoke.json
+      - name: "Деньги и callback'и, test=0 (stand_events.py)"
+        if: always() && steps.seed.outcome == 'success'
+        run: |
+          set -a; . ops/tests/stand.env; set +a
+          CENTRALDSP_TEST_MODE=1 CDSP_STAND_TEST0=1 python ops/testing/stand_events.py \
+            --stand-file /tmp/stand-private/stand.json \
+            --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
+            --redis redis://127.0.0.1:16379/0 \
+            --bidder http://127.0.0.1:18090 --bidder http://127.0.0.1:18091 \
+            --backend http://127.0.0.1:18000 \
+            --proxy http://127.0.0.1:18080 --proxy-host 127.0.0.1:18080 \
+            --run-id "${STAND_RUN_ID}e" \
+            --only evt02 --only evt03 --only evt04_mon03 --only mon01_02 --only mon04 --only mon07_09 --only mon17 \
+            --json-out /tmp/stand-reports/events.json
+      - name: "Диагностика стека"
+        if: always() && steps.up.outcome != 'skipped'
+        run: |
+          docker compose ps -a > /tmp/stand-reports/compose-ps.txt 2>&1 || true
+          docker compose logs --no-color > /tmp/stand-reports/compose.log 2>&1 || true
+      - name: "SSP-09, токены партнёров не в логах стека"
+        if: always() && steps.seed.outcome == 'success'
+        run: |
+          python - <<'PY'
+          import json, sys
+          sys.path.insert(0, "ops/testing")
+          import run_suite
+          st = json.load(open("/tmp/stand-private/stand.json"))
+          secrets = {p["token"] for p in st["partners"].values() if p.get("token")}
+          r = run_suite.scan_for_secrets(["/tmp/stand-reports/compose.log"], secrets)
+          print(r.status, r.detail)
+          sys.exit(0 if r.status == "PASS" else 1)
+          PY
+      - name: "Сводка"
+        if: always()
+        run: |
+          {
+            echo "### Stand: compose, 2 реплики bidder-go"
+            echo
+            for f in ssp10-revoke events; do
+              test -f /tmp/stand-reports/$f.json || continue
+              python - "$f" <<'PY'
+          import json, sys
+          d = json.load(open(f"/tmp/stand-reports/{sys.argv[1]}.json"))
+          for r in d["results"]:
+              print(f"- **{r['status']}** `{r['id']}`: {r['detail'][:300]}")
+          PY
+            done
+            echo
+            echo "Пройденное здесь = 🟡 (стенд Actions, не целевой). Отчёты в артефакте stand-reports."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: "Upload reports"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stand-reports
+          path: /tmp/stand-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: "Remove stack"
+        if: always()
+        run: docker compose down -v --remove-orphans || true
