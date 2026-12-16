@@ -421,6 +421,33 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(env_check.main(["--dsn", "postgresql://u@db.example.com/centraldsp", "--run-id", "x"]), 2)
         self.assertEqual(env_check.main(["--dsn", "postgresql://u@127.0.0.1/centraldsp", "--run-id", "x"]), 2)
 
+    def test_stand_targeting_guards_and_isolation_contract(self):
+        import stand_targeting
+        base = ["--api-url", "http://127.0.0.1:9", "--bidder", "http://127.0.0.1:1", "--bidder", "http://127.0.0.1:2",
+                "--dsn", "postgresql://u@127.0.0.1/db_stand", "--admin-email", "a@b", "--admin-password", "x", "--run-id", "x"]
+        keep = {k: os.environ.pop(k, None) for k in ("CENTRALDSP_TEST_MODE", "CDSP_STAND_TEST0", "RTB_API_TOKEN")}
+        try:
+            self.assertEqual(stand_targeting.main(base), 2)                      # нет TEST_MODE
+            os.environ["CENTRALDSP_TEST_MODE"] = "1"
+            self.assertEqual(stand_targeting.main(base), 2)                      # нет CDSP_STAND_TEST0 (бюджет идёт на test=0)
+            os.environ["CDSP_STAND_TEST0"] = "1"
+            self.assertEqual(stand_targeting.main(base), 2)                      # нет RTB_API_TOKEN
+            os.environ["RTB_API_TOKEN"] = "t"
+            bad_dsn = [a if not a.startswith("postgresql") else "postgresql://u@127.0.0.1/centraldsp" for a in base]
+            self.assertEqual(stand_targeting.main(bad_dsn), 2)                   # БД без stand
+            remote = [a if a != "http://127.0.0.1:2" else "http://203.0.113.5:2" for a in base]
+            self.assertEqual(stand_targeting.main(remote), 2)                    # не loopback
+            one = ["--api-url", "http://127.0.0.1:9", "--bidder", "http://127.0.0.1:1", *base[6:]]
+            self.assertEqual(stand_targeting.main(one), 2)                       # одна реплика
+        finally:
+            for k, v in keep.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+        # Изоляция: домен запуска уникален, страна сценария не RU (RU занята основной кампанией стенда).
+        self.assertNotEqual(stand_targeting.ISOLATED_COUNTRY, "RU")
+        self.assertEqual(stand_targeting.PROPAGATION_DEADLINE_S, 35.0)           # 30 с тикер фида + 5 с запас: не ослаблять
+
     def test_audit_parser_reads_ids(self):
         audit = Path(__file__).resolve().parents[2] / "docs" / "audit" / "pre_ssp_test_audit.md"
         if not audit.is_file():

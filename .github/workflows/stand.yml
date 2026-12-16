@@ -103,6 +103,16 @@ jobs:
             --run-id "${STAND_RUN_ID}e" \
             --only evt02 --only evt03 --only evt04_mon03 --only mon01_02 --only mon04 --only mon07_09 --only mon17 \
             --json-out /tmp/stand-reports/events.json
+      - name: "Таргетинг D: TGT-01, 02, 12, 13, 14 (stand_targeting.py, 2 реплики, test=1 и бюджет на test=0)"
+        if: always() && steps.seed.outcome == 'success'
+        run: |
+          set -a; . ops/tests/stand.env; set +a
+          CENTRALDSP_TEST_MODE=1 CDSP_STAND_TEST0=1 python ops/testing/stand_targeting.py \
+            --api-url http://127.0.0.1:18000 \
+            --bidder http://127.0.0.1:18090 --bidder http://127.0.0.1:18091 \
+            --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
+            --admin-email "stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" --admin-password 'Stand-Seed-Pass-2026!' \
+            --run-id "${STAND_RUN_ID}d" --json-out /tmp/stand-reports/targeting.json
       - name: "Изоляция стенда (env_check.py: ENV-01..05)"
         if: always() && steps.seed.outcome == 'success'
         env:
@@ -155,7 +165,7 @@ jobs:
           {
             echo "### Stand: compose, 2 реплики bidder-go"
             echo
-            for f in env ssp10-revoke events; do
+            for f in env ssp10-revoke targeting events; do
               test -f /tmp/stand-reports/$f.json || continue
               python - "$f" <<'PY'
           import json, sys
