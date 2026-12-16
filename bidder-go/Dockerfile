@@ -2,7 +2,7 @@
 # Audit O-07 / C6: оба базовых образа закреплены tag + digest (обновлять
 # осознанно, отдельным PR — docs/DEPLOYMENT.md §13). Runtime — distroless
 # :nonroot (uid 65532), без shell и пакетного менеджера.
-FROM golang:1.26.10-alpine@sha256:27f2d3b83cfc5803c8078f8e730af0f7c431bf067afaec8f60a36fb763187cba AS build
+FROM golang:1.26.12-alpine@sha256:426fae1bef2c468880e78a07e6d4ebf66488d516850a135b8fa2e8abdf45f3dd AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
