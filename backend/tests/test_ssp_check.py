@@ -3,6 +3,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ssp_check import ip_allowed, make_test_bid_request, validate_bid_response  # noqa: E402
@@ -165,3 +167,138 @@ def test_feed_reload_without_token(monkeypatch):
     monkeypatch.delenv("RTB_API_TOKEN", raising=False)
     ok, detail = asyncio.run(request_feed_reload_detail())
     assert not ok and "RTB_API_TOKEN" in detail
+
+
+# --- F-8 / SSP-10: перечитывание фида на ВСЕХ репликах bidder --------------------
+
+
+def _fake_dns(monkeypatch, mapping):
+    """Подменяет socket.getaddrinfo: имя -> список IP (как embedded DNS compose)."""
+    import socket
+
+    def fake(host, port, *args, **kwargs):
+        if host not in mapping:
+            raise socket.gaierror(socket.EAI_NONAME, "no such host")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0)) for ip in mapping[host]]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+
+
+def _reload_all(handler, monkeypatch, *, bidder_url="http://bidder-go:8090"):
+    import asyncio
+
+    import httpx
+
+    import ssp_check
+
+    monkeypatch.setenv("RTB_API_TOKEN", "t")
+    monkeypatch.setattr(ssp_check, "BIDDER_URL", bidder_url)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        return asyncio.run(ssp_check.request_feed_reload_detail(client))
+    finally:
+        asyncio.run(client.aclose())
+
+
+def test_feed_reload_hits_every_replica_behind_service_name(monkeypatch):
+    """Имя сервиса резолвится в адреса всех реплик (compose DNS): reload уходит на каждую."""
+    import httpx
+
+    monkeypatch.delenv("BIDDER_URLS", raising=False)
+    _fake_dns(monkeypatch, {"bidder-go": ["172.18.0.5", "172.18.0.6", "172.18.0.7"]})
+    seen = []
+
+    def handler(req: httpx.Request):
+        seen.append((req.url.host, req.url.port, req.url.path, req.headers.get("x-centraldsp-internal-check")))
+        return httpx.Response(200, json={"ok": True})
+
+    ok, detail = _reload_all(handler, monkeypatch)
+    assert ok and detail == ""
+    assert sorted(seen) == [
+        ("172.18.0.5", 8090, "/internal/feed/reload", "t"),
+        ("172.18.0.6", 8090, "/internal/feed/reload", "t"),
+        ("172.18.0.7", 8090, "/internal/feed/reload", "t"),
+    ]
+
+
+def test_feed_reload_explicit_bidder_urls_win_over_dns(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("BIDDER_URLS", "http://bidder-a:8090, http://bidder-b:8090/ ,http://bidder-a:8090")
+    _fake_dns(monkeypatch, {"bidder-go": ["172.18.0.5", "172.18.0.6"]})
+    hosts = []
+
+    def handler(req: httpx.Request):
+        hosts.append(req.url.host)
+        return httpx.Response(200, json={"ok": True})
+
+    ok, _ = _reload_all(handler, monkeypatch)
+    assert ok
+    assert sorted(hosts) == ["bidder-a", "bidder-b"]  # дубль схлопнут, DNS не используется
+
+
+def test_feed_reload_one_replica_failing_is_not_success(monkeypatch):
+    """Остальные реплики перечитывают фид, но итог НЕ ok и называет упавшую реплику."""
+    import httpx
+
+    monkeypatch.delenv("BIDDER_URLS", raising=False)
+    _fake_dns(monkeypatch, {"bidder-go": ["172.18.0.5", "172.18.0.6"]})
+    reloaded = []
+
+    def handler(req: httpx.Request):
+        if req.url.host == "172.18.0.6":
+            return httpx.Response(502, json={"ok": False, "error": "feed: backend 503"})
+        reloaded.append(req.url.host)
+        return httpx.Response(200, json={"ok": True})
+
+    ok, detail = _reload_all(handler, monkeypatch)
+    assert reloaded == ["172.18.0.5"]
+    assert not ok
+    assert "172.18.0.6" in detail and "502" in detail and "backend 503" in detail
+    assert "172.18.0.5" not in detail
+
+
+def test_feed_reload_unreachable_replica_is_reported(monkeypatch):
+    import httpx
+
+    monkeypatch.delenv("BIDDER_URLS", raising=False)
+    _fake_dns(monkeypatch, {"bidder-go": ["172.18.0.5", "172.18.0.6"]})
+
+    def handler(req: httpx.Request):
+        if req.url.host == "172.18.0.6":
+            raise httpx.ConnectError("refused", request=req)
+        return httpx.Response(200, json={"ok": True})
+
+    ok, detail = _reload_all(handler, monkeypatch)
+    assert not ok and "172.18.0.6" in detail and "ConnectError" in detail
+
+
+@pytest.mark.parametrize("bidder_url", ["http://127.0.0.1:8090", "http://localhost:8090", "http://[::1]:8090"])
+def test_feed_reload_literal_ip_and_localhost_are_not_expanded(monkeypatch, bidder_url):
+    import httpx
+
+    monkeypatch.delenv("BIDDER_URLS", raising=False)
+    _fake_dns(monkeypatch, {"localhost": ["127.0.0.1", "127.0.0.2"]})
+    urls = []
+
+    def handler(req: httpx.Request):
+        urls.append(str(req.url))
+        return httpx.Response(200, json={"ok": True})
+
+    ok, _ = _reload_all(handler, monkeypatch, bidder_url=bidder_url)
+    assert ok and urls == [bidder_url + "/internal/feed/reload"]
+
+
+def test_feed_reload_dns_failure_falls_back_to_configured_url(monkeypatch):
+    import httpx
+
+    monkeypatch.delenv("BIDDER_URLS", raising=False)
+    _fake_dns(monkeypatch, {})  # любое имя -> gaierror
+    urls = []
+
+    def handler(req: httpx.Request):
+        urls.append(str(req.url))
+        return httpx.Response(200, json={"ok": True})
+
+    ok, _ = _reload_all(handler, monkeypatch)
+    assert ok and urls == ["http://bidder-go:8090/internal/feed/reload"]

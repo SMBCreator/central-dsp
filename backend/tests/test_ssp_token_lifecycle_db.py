@@ -37,6 +37,10 @@ from auth import current_user  # noqa: E402
 from routers import bidder_feed, supply_partners as sp_router  # noqa: E402
 
 
+# Фикстура env подменяет ssp_check.request_feed_reload; F-8 тестам нужен оригинал.
+_ORIGINAL_REQUEST_FEED_RELOAD = ssp_check.request_feed_reload
+
+
 class _AuthPassed(Exception):
     """Маркер: process_bid_request прошёл auth и дошёл до QPS-гейта."""
 
@@ -290,6 +294,149 @@ def test_ssp10_token_revocation_is_immediate(env, monkeypatch):
                 await conn.execute("UPDATE supply_partners SET status = 'active' WHERE id = $1", pid)
                 assert await _bid(ek, tok2) == 403
                 assert await _bid(ek, tok1) == 403
+        finally:
+            await conn.execute("DELETE FROM supply_partners WHERE user_id = $1", admin["id"])
+            await conn.execute("DELETE FROM users WHERE id = $1", admin["id"])
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+class _BidderReplica:
+    """Реплика Go-биддера: держит снапшот /rtb-feed/partners и перечитывает его ТОЛЬКО
+    по POST /internal/feed/reload (плановый тикер 30 с в тесте не идёт). Токен принимается,
+    если партнёр в снапшоте и хэш совпал с текущим или предыдущим (как partner_auth.go)."""
+
+    def __init__(self, name: str, feed_client: httpx.AsyncClient):
+        self.name = name
+        self.reloads = 0
+        self._feed = feed_client
+        self.partners: dict[str, dict] = {}
+
+    async def refresh(self) -> None:
+        r = await self._feed.get("/rtb-feed/partners", headers={"Authorization": "Bearer feed-token-test"})
+        self.partners = {p["endpoint_key"]: p for p in r.json()["partners"]}
+
+    def accepts(self, endpoint_key: str, token: str) -> bool:
+        p = self.partners.get(endpoint_key)
+        if not p:
+            return False
+        h = ssp_tokens.hash_token(token)
+        return h == p.get("auth_token_hash") or (bool(p.get("token_prev_hash")) and h == p["token_prev_hash"])
+
+
+def _replica_transport(routes: dict[str, _BidderReplica], failing: set[str] = frozenset()):
+    """MockTransport, раздающий запросы по host: IP реплик и имя сервиса (DNS-round-robin
+    docker отдаёт имя одной реплике — первой)."""
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        host = req.url.host
+        if req.url.path != "/internal/feed/reload" or req.headers.get("x-centraldsp-internal-check") != "feed-token-test":
+            return httpx.Response(403)
+        if host in failing:
+            return httpx.Response(502, json={"ok": False, "error": "feed: backend 503"})
+        replica = routes[host]
+        replica.reloads += 1
+        await replica.refresh()
+        return httpx.Response(200, json={"ok": True})
+
+    return httpx.MockTransport(handler)
+
+
+def _two_replica_dns(monkeypatch):
+    import socket
+
+    def fake(host, port, *a, **k):
+        if host != "bidder-go":
+            raise socket.gaierror(socket.EAI_NONAME, "no such host")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0)) for ip in ("172.18.0.5", "172.18.0.6")]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+    monkeypatch.delenv("BIDDER_URLS", raising=False)
+    monkeypatch.setattr(ssp_check, "BIDDER_URL", "http://bidder-go:8090")
+
+
+def test_ssp10_f8_revocation_reaches_all_bidder_replicas(env, monkeypatch):
+    """F-8 / SSP-10: после DELETE /token ВСЕ реплики bidder перечитали фид и отвергают
+    текущий и предыдущий токен без ожидания планового обновления."""
+    _two_replica_dns(monkeypatch)
+    real_reload = _ORIGINAL_REQUEST_FEED_RELOAD
+
+    async def scenario():
+        conn = await asyncpg.connect(DATABASE_URL)
+        admin = await _admin(conn)
+        try:
+            async with _client(admin) as c:
+                a, b = _BidderReplica("a", c), _BidderReplica("b", c)
+                transport = _replica_transport({"172.18.0.5": a, "172.18.0.6": b, "bidder-go": a})
+                reload_client = httpx.AsyncClient(transport=transport)
+
+                async def _via_replicas(client=None):
+                    return await real_reload(reload_client)
+
+                monkeypatch.setattr(ssp_check, "request_feed_reload", _via_replicas)
+
+                pid, ek, tok1 = await _active_partner(c, conn, "SSP revoke 2 replicas")
+                tok2 = (await c.post(f"/supply-partners/{pid}/token")).json()["token"]
+                await a.refresh()
+                await b.refresh()
+                a.reloads = b.reloads = 0
+                # до отзыва обе реплики принимают и текущий, и предыдущий (окно ротации)
+                assert all(r.accepts(ek, t) for r in (a, b) for t in (tok1, tok2))
+
+                r = await c.delete(f"/supply-partners/{pid}/token")
+                assert r.status_code == 204
+                for replica in (a, b):
+                    assert not replica.accepts(ek, tok2), f"реплика {replica.name} приняла отозванный токен"
+                    assert not replica.accepts(ek, tok1), f"реплика {replica.name} приняла предыдущий токен"
+                assert (a.reloads, b.reloads) == (1, 1), "reload должен дойти до каждой реплики"
+                assert r.headers.get("x-bidder-reload") == "complete"
+                await reload_client.aclose()
+        finally:
+            await conn.execute("DELETE FROM supply_partners WHERE user_id = $1", admin["id"])
+            await conn.execute("DELETE FROM users WHERE id = $1", admin["id"])
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+def test_ssp10_f8_revoke_still_succeeds_but_reports_incomplete_reload(env, monkeypatch, caplog):
+    """Отзыв в БД состоялся всегда; если реплика не перечитала фид — 204, но заголовок
+    X-Bidder-Reload: incomplete и error-лог с адресом реплики (токен не показывается)."""
+    _two_replica_dns(monkeypatch)
+    real_reload = _ORIGINAL_REQUEST_FEED_RELOAD
+
+    async def scenario():
+        conn = await asyncpg.connect(DATABASE_URL)
+        admin = await _admin(conn)
+        try:
+            async with _client(admin) as c:
+                a, b = _BidderReplica("a", c), _BidderReplica("b", c)
+                transport = _replica_transport(
+                    {"172.18.0.5": a, "172.18.0.6": b, "bidder-go": a}, failing={"172.18.0.6"}
+                )
+                reload_client = httpx.AsyncClient(transport=transport)
+
+                async def _via_replicas(client=None):
+                    return await real_reload(reload_client)
+
+                monkeypatch.setattr(ssp_check, "request_feed_reload", _via_replicas)
+
+                pid, ek, tok = await _active_partner(c, conn, "SSP revoke partial")
+                await a.refresh()
+                await b.refresh()
+
+                with caplog.at_level("ERROR"):
+                    r = await c.delete(f"/supply-partners/{pid}/token")
+                assert r.status_code == 204
+                assert r.headers.get("x-bidder-reload") == "incomplete"
+                assert not a.accepts(ek, tok)  # исправная реплика перечитала
+                assert any("172.18.0.6" in rec.getMessage() for rec in caplog.records)
+                assert all(tok not in rec.getMessage() for rec in caplog.records)
+                # в БД отзыв состоялся независимо от реплик
+                row = await conn.fetchrow("SELECT auth_token_hash, token_revoked_at FROM supply_partners WHERE id = $1", pid)
+                assert row["auth_token_hash"] is None and row["token_revoked_at"] is not None
+                await reload_client.aclose()
         finally:
             await conn.execute("DELETE FROM supply_partners WHERE user_id = $1", admin["id"])
             await conn.execute("DELETE FROM users WHERE id = $1", admin["id"])
