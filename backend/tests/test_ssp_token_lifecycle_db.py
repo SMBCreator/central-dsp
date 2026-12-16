@@ -346,9 +346,12 @@ def _replica_transport(routes: dict[str, _BidderReplica], failing: set[str] = fr
 def _two_replica_dns(monkeypatch):
     import socket
 
+    real_getaddrinfo = socket.getaddrinfo
+
     def fake(host, port, *a, **k):
+        # Только имя сервиса подменяется; остальное (localhost из DATABASE_URL) — настоящий резолвер.
         if host != "bidder-go":
-            raise socket.gaierror(socket.EAI_NONAME, "no such host")
+            return real_getaddrinfo(host, port, *a, **k)
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0)) for ip in ("172.18.0.5", "172.18.0.6")]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake)

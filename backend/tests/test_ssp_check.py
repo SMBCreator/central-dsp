@@ -176,10 +176,15 @@ def _fake_dns(monkeypatch, mapping):
     """Подменяет socket.getaddrinfo: имя -> список IP (как embedded DNS compose)."""
     import socket
 
+    real_getaddrinfo = socket.getaddrinfo
+    service_names = {"bidder-go", "bidder-a", "bidder-b", "localhost"}
+
     def fake(host, port, *args, **kwargs):
-        if host not in mapping:
+        if host in mapping:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0)) for ip in mapping[host]]
+        if host in service_names:
             raise socket.gaierror(socket.EAI_NONAME, "no such host")
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0)) for ip in mapping[host]]
+        return real_getaddrinfo(host, port, *args, **kwargs)  # всё прочее — настоящий резолвер
 
     monkeypatch.setattr(socket, "getaddrinfo", fake)
 
