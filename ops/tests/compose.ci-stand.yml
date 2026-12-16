@@ -1,0 +1,36 @@
+# Override для стенда GitHub Actions (.github/workflows/stand.yml), задача 5 плана аудита.
+# Поднимает compose-стек из ИСХОДНИКОВ с несколькими репликами bidder-go
+# (`up --scale bidder-go=2`), чтобы проверить то, что не проверить в песочнице без Docker:
+# DNS-резолв имени `bidder-go` во все реплики (F-8), настоящие реплики Go с общим Redis.
+#
+# Все порты только на 127.0.0.1 раннера. Реплики bidder-go получают порты из диапазона
+# 18090-18091 (какой порт какой реплике — неважно: проверки ходят на обе).
+# Использовать ТОЛЬКО с COMPOSE_PROJECT_NAME=centraldsp-ci-* (guard в workflow).
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${STAND_PG_PORT:-15432}:5432"
+  redis:
+    ports:
+      - "127.0.0.1:${STAND_REDIS_PORT:-16379}:6379"
+  backend:
+    env_file: !override
+      - path: ops/tests/stand.env
+        required: true
+    ports: !override
+      - "127.0.0.1:${STAND_BACKEND_PORT:-18000}:8000"
+    # Код ИЗ ОБРАЗА (собран из checkout), без dev bind-mount ./backend:/app.
+    volumes: !override
+      - geoip_data:/data:ro
+      - uploads_data:/data/uploads
+  scheduler:
+    env_file: !override
+      - path: ops/tests/stand.env
+        required: true
+  bidder-go:
+    ports: !override
+      - "127.0.0.1:18090-18091:8090"
+
+networks:
+  centraldsp:
+    name: ${COMPOSE_PROJECT_NAME}-network

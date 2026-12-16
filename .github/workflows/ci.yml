@@ -181,6 +181,27 @@ jobs:
           assert c['services']['postgres']['environment']['POSTGRES_DB'].endswith('_ci')
           assert c['services']['postgres']['ports'][0]['host_ip'] == '127.0.0.1'
           PY
+      - name: stand override renders isolated and scalable (workflow stand.yml)
+        env:
+          COMPOSE_PROJECT_NAME: centraldsp-ci-stand-config
+        run: |
+          docker compose -f compose.yml -f ops/tests/compose.ci-stand.yml --env-file ops/tests/stand.env config --format json > /tmp/stand.json
+          python3 - <<'PY'
+          import json
+          c = json.load(open('/tmp/stand.json'))
+          s = c['services']
+          assert c['name'] == 'centraldsp-ci-stand-config'
+          assert all(n['name'].startswith('centraldsp-ci-stand-config-') for n in c['networks'].values()), c['networks']
+          assert all(v['name'].startswith('centraldsp-ci-stand-config_') for v in c['volumes'].values()), c['volumes']
+          assert 'stand' in s['postgres']['environment']['POSTGRES_DB'], 'stand_events guard requires "stand" in DB name'
+          assert s['backend']['environment']['APP_ENV'] == 'dev'
+          for name, svc in s.items():
+              assert 'container_name' not in svc, f'{name}: container_name makes --scale impossible'
+              for p in svc.get('ports', []):
+                  assert p.get('host_ip') == '127.0.0.1', f'{name}: port {p} is not loopback-only'
+          bidder_ports = s['bidder-go']['ports']
+          assert len(bidder_ports) >= 1 and all(str(p['published']) in ('18090-18091', '18090', '18091') or '-' in str(p['published']) for p in bidder_ports), bidder_ports
+          PY
       - name: shellcheck ops scripts
         run: |
           sudo apt-get install -y -q shellcheck >/dev/null
