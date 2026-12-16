@@ -870,7 +870,7 @@ func (h *Handler) persistBidMeta(ctx interface {
 		"bid_type": bidTypeName(c.BidType),
 		"bid_cpc":  bidCPCMeta(bidCPC),
 		// Валюта ответа и курс бида: win() переводит ${AUCTION_PRICE} в RUB
-		// тем же курсом (rtb.py:_to_rub_price) — без дрейфа к моменту нотиса.
+		// тем же курсом (rtb.py:_clearing_price_rub) — без дрейфа к моменту нотиса.
 		"cur":     respCur,
 		"fx_rate": fxRate,
 		// Frequency cap (R-06): устройство и окна бида. Python settle_win по ним

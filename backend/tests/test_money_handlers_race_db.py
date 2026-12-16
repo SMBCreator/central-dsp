@@ -271,6 +271,91 @@ def test_reported_price_never_bills_above_our_bid(monkeypatch, reported, expecte
     _run(monkeypatch, "win", body)
 
 
+REJECTED_PRICES = ["0", "0.0", "-5", "-0.01", "nan", "NaN", "inf", "-inf", "Infinity", "abc", "1,5", "0x10", "1e-9"]
+
+
+def _rejected_counter() -> float:
+    from obs_metrics import snapshot
+
+    return snapshot()["counters"].get("rtb_clearing_price_rejected_total", 0.0)
+
+
+async def _assert_untouched(pool, ids, bid, redis_calls, *, wins=0):
+    async with pool.acquire() as conn:
+        m = await _money(conn, ids, bid)
+        once = await conn.fetchval("SELECT count(*) FROM bid_event_once WHERE bid_id = $1 AND kind IN ('win','burl')", bid)
+    assert m["spend_rows"] == 0 and m["spent"] == 0, m
+    assert m["balance"] == Decimal("100") and m["other_balance"] == Decimal("100"), m
+    assert (m["billable"], m["stats_spend"]) == (0, 0), m
+    assert m["wins"] == wins, m
+    # Отказ не «сжигает» дедуп: валидный повтор от SSP ещё должен списать.
+    assert once == wins, once
+    assert not any(c.startswith("settle:") for c in redis_calls), redis_calls
+
+
+@pytest.mark.parametrize("reported", REJECTED_PRICES)
+def test_f9_win_mode_rejects_invalid_clearing_price_without_billing(monkeypatch, reported):
+    """F-9 / MON-07: цена <= 0, NaN/inf, нечисловая — 400, списания нет, метрика, резерв не трогаем (TTL)."""
+
+    async def body(pool, ids, new_bid, redis_calls):
+        bid, token = new_bid()
+        before = _rejected_counter()
+        with pytest.raises(HTTPException) as exc:
+            await rtb_module.win_notice(bid=token, price=reported)
+        assert exc.value.status_code == 400
+        assert _rejected_counter() == before + 1
+        await _assert_untouched(pool, ids, bid, redis_calls)
+        assert redis_calls == []  # резерв Redis не переводится и не освобождается: его снимет TTL
+
+        # Повтор с корректной ценой списывает ровно один раз.
+        assert await rtb_module.win_notice(bid=token, price="80") == {"ok": True}
+        async with pool.acquire() as conn:
+            m = await _money(conn, ids, bid)
+        assert (m["spend_rows"], m["spent"]) == (1, Decimal("0.08"))
+
+    _run(monkeypatch, "win", body)
+
+
+@pytest.mark.parametrize("reported", ["", None])
+def test_f9_empty_price_behaviour_unchanged_first_price_default(monkeypatch, reported):
+    """Пустая/отсутствующая цена: поведение не менялось (списание по ставке) до согласования с SSP."""
+
+    async def body(pool, ids, new_bid, _redis_calls):
+        bid, token = new_bid()
+        before = _rejected_counter()
+        assert await rtb_module.win_notice(bid=token, price=reported) == {"ok": True}
+        assert _rejected_counter() == before
+        async with pool.acquire() as conn:
+            m = await _money(conn, ids, bid)
+        assert (m["spend_rows"], m["spent"]) == (1, Decimal("0.1"))
+
+    _run(monkeypatch, "win", body)
+
+
+@pytest.mark.parametrize("reported", ["0", "-5", "nan", "abc"])
+def test_f9_burl_mode_rejects_invalid_price_on_burl_and_still_bills_valid_retry(monkeypatch, reported):
+    """burl-режим: деньги двигает burl, его невалидная цена отклоняется (400); nurl цену не использует
+    и по-прежнему только считает win; корректный burl после отказа списывает один раз."""
+
+    async def body(pool, ids, new_bid, redis_calls):
+        bid, token = new_bid()
+        assert (await rtb_module.win_notice(bid=token, price=reported)).get("pending_burl") is True
+        before = _rejected_counter()
+        with pytest.raises(HTTPException) as exc:
+            await rtb_module.billing_notice(bid=token, price=reported)
+        assert exc.value.status_code == 400
+        assert _rejected_counter() == before + 1
+        await _assert_untouched(pool, ids, bid, redis_calls, wins=1)
+
+        res = await rtb_module.billing_notice(bid=token, price="80")
+        assert res.get("ok") is True and "duplicate" not in res
+        async with pool.acquire() as conn:
+            m = await _money(conn, ids, bid)
+        assert (m["spend_rows"], m["spent"]) == (1, Decimal("0.08"))
+
+    _run(monkeypatch, "burl", body)
+
+
 def test_forged_unknown_and_expired_tokens_move_no_money(monkeypatch):
     """EVT-02/03: подделка, подменённый bid, неизвестный и просроченный бид."""
 

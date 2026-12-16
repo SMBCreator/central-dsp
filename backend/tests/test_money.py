@@ -68,12 +68,43 @@ class TestClampClearingPrice:
     def test_missing_falls_back_to_bid(self):
         assert clamp_clearing_price(None, self.BID) == self.BID
 
-    def test_junk_falls_back_to_bid(self):
-        assert clamp_clearing_price("${AUCTION_PRICE}", self.BID) == self.BID
-        assert clamp_clearing_price("nan", self.BID) == self.BID
+    def test_no_price_information_falls_back_to_bid(self):
+        # F-9: пустая цена и неподставленный макрос SSP (MON-09) — нет информации о цене,
+        # а не ложная цена: поведение first-price не менялось, вопрос к SSP в плане аудита.
+        for silent in ("", "   ", "${AUCTION_PRICE}", " ${AUCTION_PRICE} ", "%24%7BAUCTION_PRICE%7D"):
+            assert clamp_clearing_price(silent, self.BID) == self.BID, repr(silent)
 
-    def test_negative_falls_back_to_bid(self):
-        assert clamp_clearing_price("-5", self.BID) == self.BID
+    @pytest.mark.parametrize("bad", ["0", "0.0", "-0", "-5", "-0.01", 0, -1, 0.0, Decimal("-3"), "1e-9", "0.0000004"])
+    def test_non_positive_price_is_rejected(self, bad):
+        # F-9 / MON-07: цена <= 0 (в том числе округляющаяся до нуля в 6 знаках) — не «бесплатная победа».
+        with pytest.raises(ValueError) as exc:
+            clamp_clearing_price(bad, self.BID)
+        assert getattr(exc.value, "reason", None) == "non_positive"
 
-    def test_zero_is_accepted(self):
-        assert clamp_clearing_price("0", self.BID) == ZERO
+    @pytest.mark.parametrize("bad", ["nan", "NaN", "-nan", "inf", "-inf", "Infinity", "-Infinity", float("nan"), float("inf")])
+    def test_non_finite_price_is_rejected(self, bad):
+        with pytest.raises(ValueError) as exc:
+            clamp_clearing_price(bad, self.BID)
+        assert getattr(exc.value, "reason", None) == "non_finite"
+
+    @pytest.mark.parametrize("bad", ["abc", "1,5", "0x10", "12abc", "--5", "1.2.3", "price", "null", "undefined"])
+    def test_non_numeric_price_is_rejected(self, bad):
+        with pytest.raises(ValueError) as exc:
+            clamp_clearing_price(bad, self.BID)
+        assert getattr(exc.value, "reason", None) == "non_numeric"
+
+    def test_fx_rate_applied_after_validation(self):
+        # Цена приходит в валюте ответа; курс бида переводит в RUB, затем clamp к ставке.
+        assert clamp_clearing_price("0.02", self.BID, fx_rate=90.0) == Decimal("1.8")
+        assert clamp_clearing_price("0.5", self.BID, fx_rate=90.0) == self.BID
+
+    def test_huge_price_with_fx_overflow_is_clamped_not_rejected(self):
+        # 1e308 * 90 переполняет float до inf: это «выше ставки» (MON-08), а не NaN/inf от SSP.
+        assert clamp_clearing_price("1e308", self.BID, fx_rate=90.0) == self.BID
+        assert clamp_clearing_price("1e400", self.BID) == self.BID
+
+    def test_invalid_price_is_checked_even_with_fx_rate(self):
+        with pytest.raises(ValueError):
+            clamp_clearing_price("-5", self.BID, fx_rate=90.0)
+        with pytest.raises(ValueError):
+            clamp_clearing_price("nan", self.BID, fx_rate=90.0)

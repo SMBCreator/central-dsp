@@ -37,6 +37,7 @@ _COUNTER_HELP = {
     "rtb_viewable_imps_total": "Viewable impression events (MRC 50%/1s) accepted.",
     "rtb_clicks_total": "Click events accepted.",
     "rtb_event_token_rejects_total": "Event notifications rejected (bad/expired token).",
+    "rtb_clearing_price_rejected_total": "Win/burl notices rejected (HTTP 400, no billing) because ${AUCTION_PRICE} was <= 0, NaN/inf or not a number (F-9 / MON-07). Sustained growth for one SSP = broken macro substitution on their side.",
     # Consumer событий Go-биддера (events_consumer.py): rtb:events -> bid_events/stats_hourly.
     "rtb_events_consumed_total": "Bid/loss events consumed from the Go bidder Redis stream.",
     "rtb_events_consumer_errors_total": "Consumer iterations that failed (Redis/PG error, retried with backoff).",

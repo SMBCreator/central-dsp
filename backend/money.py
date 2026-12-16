@@ -8,6 +8,7 @@ Currency is RUB system-wide; bid prices are CPM (per 1000 impressions).
 """
 import os
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from urllib.parse import unquote
 
 CURRENCY = os.environ.get("RTB_CURRENCY", "RUB")
 
@@ -52,21 +53,65 @@ def cpm_to_cost(cpm_price) -> Decimal:
     return (money(cpm_price) / _THOUSAND).quantize(_Q6, rounding=ROUND_HALF_UP)
 
 
-def clamp_clearing_price(reported, bid_price) -> Decimal:
-    """Second-price sanity: 0 <= clearing price <= our bid price.
+class InvalidClearingPrice(ValueError):
+    """${AUCTION_PRICE} пришёл, но не может быть ценой клиринга (F-9 / MON-07).
+
+    reason: "non_positive" (<= 0, в т.ч. округляется до 0 в 6 знаках),
+    "non_finite" (NaN/inf) или "non_numeric" (не число). Callback отклоняется,
+    деньги не двигаются.
+    """
+
+    def __init__(self, reason: str, reported) -> None:
+        super().__init__(f"invalid clearing price ({reason}): {str(reported)[:40]!r}")
+        self.reason = reason
+
+
+def _is_silent(text: str) -> bool:
+    """Пустая строка или неподставленный макрос SSP: информации о цене нет.
+
+    Это не мусор: SSP при first price (at=1) может не подставлять цену. Поведение
+    (списание по нашей ставке) не меняется до согласования с конкретной SSP.
+    """
+    if not text:
+        return True
+    return unquote(text).strip().startswith("${")
+
+
+def clamp_clearing_price(reported, bid_price, fx_rate: float = 1.0) -> Decimal:
+    """Clearing price из ${AUCTION_PRICE}: 0 < price <= our bid price (RUB).
 
     SSPs substitute ${AUCTION_PRICE} into the win notice; a malicious or buggy
-    caller can send anything. Never bill above what we actually bid; junk,
-    negative or missing values fall back to the bid price (first-price safe
-    default), zero is accepted as an explicit free win.
+    caller can send anything. Never bill above what we actually bid.
+
+    * нет информации о цене (None, пустая строка, неподставленный макрос) ->
+      наша ставка (first-price safe default, MON-09);
+    * цена <= 0, NaN/inf или не число -> InvalidClearingPrice: списывать нельзя
+      ни по ставке, ни «бесплатно» (F-9, MON-07);
+    * иначе цена в валюте ответа * fx_rate (курс бида) -> RUB и clamp к ставке;
+      астрономическая цена (в том числе переполнение при умножении на курс) —
+      это «выше ставки», а не мусор (MON-08).
     """
     bid = money(bid_price)
     if reported is None:
         return bid
+    text = str(reported).strip()
+    if _is_silent(text):
+        return bid
     try:
-        reported_d = money(reported)
-    except ValueError:
-        return bid
-    if reported_d < ZERO:
-        return bid
+        value = Decimal(text)
+    except (InvalidOperation, ValueError):
+        raise InvalidClearingPrice("non_numeric", reported) from None
+    if not value.is_finite():
+        raise InvalidClearingPrice("non_finite", reported)
+    if value <= ZERO:
+        raise InvalidClearingPrice("non_positive", reported)
+    try:
+        rate = float(fx_rate) if fx_rate else 1.0
+        if rate > 0 and rate != 1.0:
+            value = value * Decimal(str(rate))
+        reported_d = money(value)
+    except (ValueError, ArithmeticError):
+        return bid  # не помещается в Decimal(14,6) => заведомо выше любой ставки
+    if reported_d <= ZERO:
+        raise InvalidClearingPrice("non_positive", reported)
     return min(reported_d, bid)

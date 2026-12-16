@@ -57,7 +57,7 @@ import rtb_compat
 from adomain import effective_adomain
 import url_macros
 from db import get_pool
-from money import clamp_clearing_price, cpm_to_cost
+from money import InvalidClearingPrice, clamp_clearing_price, cpm_to_cost
 from ord.service import feed_gate_sql
 from stats_math import INVENTORY_DIMENSIONS
 from tokens import sign_event_token, verify_event_token
@@ -713,14 +713,30 @@ def _fx_markup_of(cand) -> float | None:
         return None
 
 
-def _to_rub_price(reported, row):
-    """${AUCTION_PRICE} в валюте ответа -> RUB курсом бида (bidmeta.fx_rate).
-    Мусор/отсутствие цены оставляем как есть — clamp_clearing_price решит."""
+def _clearing_price_rub(reported, row, *, strict: bool = True) -> Decimal:
+    """${AUCTION_PRICE} (валюта ответа) -> цена клиринга в RUB: курс бида
+    (bidmeta.fx_rate; нет курса = RUB), затем clamp к нашей ставке.
+
+    strict=True (деньги): цена <= 0, NaN/inf или не число — отказ 400, метрика
+    rtb_clearing_price_rejected_total и предупреждение в лог; ни списания, ни
+    события не создаётся, резерв освободит TTL (F-9 / MON-07). Пустая цена и
+    неподставленный макрос — ставка (first-price default, MON-09).
+    strict=False (test=1, денег нет): невалидная цена в журнал не попадает, пишем ставку."""
+    bid_price = row["price"] or 0
     try:
         rate = float(_row_get(row, "fx_rate") or 1.0)
-        return float(reported) * rate if rate > 0 else reported
     except (TypeError, ValueError):
-        return reported
+        rate = 1.0
+    try:
+        return clamp_clearing_price(reported, bid_price, fx_rate=rate)
+    except InvalidClearingPrice as exc:
+        if not strict:
+            return clamp_clearing_price(None, bid_price)
+        obs_metrics.inc("rtb_clearing_price_rejected_total")
+        logger.warning(
+            "clearing price rejected (%s) for bid %s: %r", exc.reason, _row_get(row, "bid_id"), str(reported)[:40]
+        )
+        raise HTTPException(status_code=400, detail="Invalid clearing price") from None
 
 
 def _event_dims(row) -> dict[str, Any]:
@@ -1508,15 +1524,15 @@ async def win_notice(bid: str, price: str | None = None):
     if not row:
         raise HTTPException(status_code=404, detail="Unknown bid")
     # ${AUCTION_PRICE} приходит в валюте ответа (bidmeta.cur); в RUB — курсом
-    # самого бида (bidmeta.fx_rate), затем clamp к нашей рублёвой цене.
-    # Нет fx_rate (PG-fallback / старый бид) = RUB, курс 1.
-    clear_price = clamp_clearing_price(_to_rub_price(price, row), row["price"] or 0)
-    cost = cpm_to_cost(clear_price)
+    # самого бида (bidmeta.fx_rate), затем clamp к нашей рублёвой цене
+    # (_clearing_price_rub). Цену проверяем только там, где она двигает деньги:
+    # CPC и nurl партнёра с billing_event=burl её не используют.
 
     # OpenRTB test=1 (bidmeta.is_test от Go-биддера): SSP проверяет интеграцию.
     # Фиксируем win в журнале (видно в отчёте с флагом), но не списываем деньги
     # и не трогаем stats_hourly — иначе тест SSP исказит расход клиента.
     if _is_test_bid(row):
+        clear_price = _clearing_price_rub(price, row, strict=False)
         async with _once_txn(pool, "testwin", bid) as conn:
             if conn is not None:
                 obs_metrics.inc("rtb_test_wins_total")
@@ -1551,6 +1567,12 @@ async def win_notice(bid: str, price: str | None = None):
 
     if await _partner_billing_event(pool, row["supply_partner_id"]) == "burl":
         return await _win_pending_burl(pool, bid, row)
+
+    # F-9: невалидная цена — 400 до любой записи: ни списания, ни события, ни
+    # записи в bid_event_once (валидный повтор SSP ещё сможет списать), резерв Redis
+    # не трогаем — его освободит TTL sweeper'а Go.
+    clear_price = _clearing_price_rub(price, row)
+    cost = cpm_to_cost(clear_price)
 
     # Audit E-02: списание, событие win и stats_hourly — одна транзакция.
     # bill_win внутри открывает свою transaction() -> под внешней это savepoint.
@@ -1691,10 +1713,8 @@ async def billing_notice(bid: str, price: str | None = None):
         obs_metrics.inc("rtb_burl_in_win_mode_total")
         return {"ok": True, "ignored": "billing_event=win"}
 
-    clear_price = clamp_clearing_price(_to_rub_price(price, row), row["price"] or 0)
-    cost = cpm_to_cost(clear_price)
-
     if _is_test_bid(row):
+        clear_price = _clearing_price_rub(price, row, strict=False)
         async with _once_txn(pool, "burl", bid) as conn:
             if conn is not None:
                 await _log_event(
@@ -1710,6 +1730,10 @@ async def billing_notice(bid: str, price: str | None = None):
                 await _log_event(conn, "billable", bid_id=bid, price=row["price"], **_event_dims(row))
                 await _bump_stats(conn, "billable_imps", 0, *_stat_ids(row))
         return {"ok": True, "cpc": True}
+
+    # F-9: как в win_notice — невалидная цена отклоняется до любой записи.
+    clear_price = _clearing_price_rub(price, row)
+    cost = cpm_to_cost(clear_price)
 
     # Списание, событие billable и stats_hourly — одна транзакция (как win_notice).
     # late — по факту в БД (bid_event_once 'win_expired'), а не по Redis.
