@@ -157,9 +157,9 @@ def _run(monkeypatch, billing_event: str, body):
         monkeypatch.setattr(rtb_module, "_fire_and_forget", lambda coro: coro.close())
         rtb_module.reset_billing_event_cache()
 
-        def new_bid() -> tuple[str, str]:
+        def new_bid(**overrides) -> tuple[str, str]:
             bid = f"race-{uuid.uuid4().hex}"
-            rows[bid] = _row(ids, bid)
+            rows[bid] = {**_row(ids, bid), **overrides}
             return bid, sign_event_token(bid)
 
         try:
@@ -267,6 +267,186 @@ def test_reported_price_never_bills_above_our_bid(monkeypatch, reported, expecte
             m = await _money(conn, ids, bid)
         assert m["spent"] == expected_cost
         assert m["balance"] == Decimal("100") - expected_cost
+
+    _run(monkeypatch, "win", body)
+
+
+REJECTED_PRICES = ["0", "0.0", "-5", "-0.01", "nan", "NaN", "inf", "-inf", "Infinity", "abc", "1,5", "0x10", "1e-9"]
+
+
+def _rejected_counter() -> float:
+    from obs_metrics import snapshot
+
+    return snapshot()["counters"].get("rtb_clearing_price_rejected_total", 0.0)
+
+
+async def _assert_untouched(pool, ids, bid, redis_calls, *, wins=0):
+    async with pool.acquire() as conn:
+        m = await _money(conn, ids, bid)
+        once = await conn.fetchval("SELECT count(*) FROM bid_event_once WHERE bid_id = $1 AND kind IN ('win','burl')", bid)
+    assert m["spend_rows"] == 0 and m["spent"] == 0, m
+    assert m["balance"] == Decimal("100") and m["other_balance"] == Decimal("100"), m
+    assert (m["billable"], m["stats_spend"]) == (0, 0), m
+    assert m["wins"] == wins, m
+    # Отказ не «сжигает» дедуп: валидный повтор от SSP ещё должен списать.
+    assert once == wins, once
+    assert not any(c.startswith("settle:") for c in redis_calls), redis_calls
+
+
+@pytest.mark.parametrize("reported", REJECTED_PRICES)
+def test_f9_win_mode_rejects_invalid_clearing_price_without_billing(monkeypatch, reported):
+    """F-9 / MON-07: цена <= 0, NaN/inf, нечисловая — 400, списания нет, метрика, резерв не трогаем (TTL)."""
+
+    async def body(pool, ids, new_bid, redis_calls):
+        bid, token = new_bid()
+        before = _rejected_counter()
+        with pytest.raises(HTTPException) as exc:
+            await rtb_module.win_notice(bid=token, price=reported)
+        assert exc.value.status_code == 400
+        assert _rejected_counter() == before + 1
+        await _assert_untouched(pool, ids, bid, redis_calls)
+        assert redis_calls == []  # резерв Redis не переводится и не освобождается: его снимет TTL
+
+        # Повтор с корректной ценой списывает ровно один раз.
+        assert await rtb_module.win_notice(bid=token, price="80") == {"ok": True}
+        async with pool.acquire() as conn:
+            m = await _money(conn, ids, bid)
+        assert (m["spend_rows"], m["spent"]) == (1, Decimal("0.08"))
+
+    _run(monkeypatch, "win", body)
+
+
+@pytest.mark.parametrize("reported", ["", None])
+def test_f9_empty_price_behaviour_unchanged_first_price_default(monkeypatch, reported):
+    """Пустая/отсутствующая цена: поведение не менялось (списание по ставке) до согласования с SSP."""
+
+    async def body(pool, ids, new_bid, _redis_calls):
+        bid, token = new_bid()
+        before = _rejected_counter()
+        assert await rtb_module.win_notice(bid=token, price=reported) == {"ok": True}
+        assert _rejected_counter() == before
+        async with pool.acquire() as conn:
+            m = await _money(conn, ids, bid)
+        assert (m["spend_rows"], m["spent"]) == (1, Decimal("0.1"))
+
+    _run(monkeypatch, "win", body)
+
+
+@pytest.mark.parametrize("reported", ["0", "-5", "nan", "abc"])
+def test_f9_burl_mode_rejects_invalid_price_on_burl_and_still_bills_valid_retry(monkeypatch, reported):
+    """burl-режим: деньги двигает burl, его невалидная цена отклоняется (400); nurl цену не использует
+    и по-прежнему только считает win; корректный burl после отказа списывает один раз."""
+
+    async def body(pool, ids, new_bid, redis_calls):
+        bid, token = new_bid()
+        assert (await rtb_module.win_notice(bid=token, price=reported)).get("pending_burl") is True
+        before = _rejected_counter()
+        with pytest.raises(HTTPException) as exc:
+            await rtb_module.billing_notice(bid=token, price=reported)
+        assert exc.value.status_code == 400
+        assert _rejected_counter() == before + 1
+        await _assert_untouched(pool, ids, bid, redis_calls, wins=1)
+
+        res = await rtb_module.billing_notice(bid=token, price="80")
+        assert res.get("ok") is True and "duplicate" not in res
+        async with pool.acquire() as conn:
+            m = await _money(conn, ids, bid)
+        assert (m["spend_rows"], m["spent"]) == (1, Decimal("0.08"))
+
+    _run(monkeypatch, "burl", body)
+
+
+UNUSED_PRICE_CASES = ["0", "-5", "nan", "inf", "abc", "AUDIT", "${AUCTION_PRICE:B64}", "1e-9"]
+
+
+@pytest.mark.parametrize("billing_event", ["win", "burl"])
+def test_f9_cpc_bid_never_gets_400_and_never_pays_on_win_or_burl(monkeypatch, billing_event):
+    """CPC: деньги списывает click, цена клиринга на win/burl не используется -> невалидная цена
+    не даёт 400 ни на /win, ни на /burl, баланс не меняется, метрика отказов не растёт."""
+
+    async def body(pool, ids, new_bid, redis_calls):
+        bid, token = new_bid(bid_type="cpc", bid_cpc=5.0)
+        before = _rejected_counter()
+        for reported in UNUSED_PRICE_CASES:
+            win = await rtb_module.win_notice(bid=token, price=reported)
+            assert win.get("cpc") is True or win.get("duplicate") is True, (reported, win)
+            if billing_event == "burl":
+                burl = await rtb_module.billing_notice(bid=token, price=reported)
+                assert burl.get("cpc") is True or burl.get("duplicate") is True, (reported, burl)
+            else:
+                assert (await rtb_module.billing_notice(bid=token, price=reported)).get("ignored")
+        assert _rejected_counter() == before
+        async with pool.acquire() as conn:
+            m = await _money(conn, ids, bid)
+        assert m["spend_rows"] == 0 and m["spent"] == 0, m
+        assert m["balance"] == Decimal("100") and m["other_balance"] == Decimal("100"), m
+        # CPC burl по дизайну (R-03) считает billable-показ один раз и без денег.
+        assert (m["billable"], m["stats_spend"]) == ((1 if billing_event == "burl" else 0), 0), m
+        assert m["wins"] == 1, m  # win посчитан один раз, повторы дедуплицированы
+
+    _run(monkeypatch, billing_event, body)
+
+
+@pytest.mark.parametrize("billing_event", ["win", "burl"])
+def test_f9_test_bid_never_gets_400_and_never_pays(monkeypatch, billing_event):
+    """test=1: деньги не двигаются; невалидная цена не отклоняется (SSP проверяет интеграцию), в журнал идёт ставка."""
+
+    async def body(pool, ids, new_bid, _redis_calls):
+        bid, token = new_bid(is_test=True)
+        before = _rejected_counter()
+        for reported in UNUSED_PRICE_CASES:
+            assert await rtb_module.win_notice(bid=token, price=reported) == {"ok": True, "test": True}
+            if billing_event == "burl":
+                assert (await rtb_module.billing_notice(bid=token, price=reported)).get("test") is True
+        assert _rejected_counter() == before
+        async with pool.acquire() as conn:
+            m = await _money(conn, ids, bid)
+        assert m["spend_rows"] == 0 and m["balance"] == Decimal("100"), m
+
+    _run(monkeypatch, billing_event, body)
+
+
+def test_f9_burl_mode_nurl_with_invalid_price_is_not_rejected(monkeypatch):
+    """nurl партнёра burl цену не использует: невалидная цена не отклоняется, win считается, денег нет."""
+
+    async def body(pool, ids, new_bid, _redis_calls):
+        bid, token = new_bid()
+        before = _rejected_counter()
+        res = await rtb_module.win_notice(bid=token, price="AUDIT")
+        assert res.get("pending_burl") is True, res
+        assert _rejected_counter() == before
+        async with pool.acquire() as conn:
+            m = await _money(conn, ids, bid)
+        assert (m["spend_rows"], m["wins"]) == (0, 1)
+
+    _run(monkeypatch, "burl", body)
+
+
+UNSUPPORTED_FORMATS = [
+    "AUDIT", "${AUCTION_PRICE:B64}", "d2hhdGV2ZXI-_A==", "\u0663.5", "1_000", "x" * 5000, "5\x00", "%00", "'; DROP TABLE advertisers;--",
+]
+
+
+def test_f9_unsupported_price_formats_give_http_400_and_metric_not_500(monkeypatch):
+    """Через настоящий HTTP-стек (маршрутизация, декодирование query): 400 + метрика, 5xx нет, денег нет.
+    Адаптеры форматов цены под конкретную SSP (шифрованная цена, AUDIT, ${AUCTION_PRICE:B64}) — отдельный пункт плана."""
+    import httpx
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(rtb_module.router)
+
+    async def body(pool, ids, new_bid, redis_calls):
+        bid, token = new_bid()
+        before = _rejected_counter()
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            for fmt in UNSUPPORTED_FORMATS:
+                r = await c.get("/rtb/win", params={"bid": token, "price": fmt})
+                assert r.status_code == 400, (fmt[:30], r.status_code, r.text[:100])
+                assert r.json() == {"detail": "Invalid clearing price"}
+        assert _rejected_counter() == before + len(UNSUPPORTED_FORMATS)
+        await _assert_untouched(pool, ids, bid, redis_calls)
 
     _run(monkeypatch, "win", body)
 

@@ -272,11 +272,18 @@ def test_no_bid_when_rate_missing(monkeypatch):
 # ------------------------------------------------------------- win path ---
 
 def test_auction_price_converted_to_rub_by_bid_rate():
-    row = {"fx_rate": EFFECTIVE, "cur": "USD"}
+    from fastapi import HTTPException
+
+    row = {"fx_rate": EFFECTIVE, "cur": "USD", "price": 200.0}
     # SSP сообщил клиринг 1.1 USD -> 101.97 ₽.
-    assert rtb._to_rub_price("1.1", row) == pytest.approx(101.97)
+    assert float(rtb._clearing_price_rub("1.1", row)) == pytest.approx(101.97)
     # Рублёвый / старый бид без fx_rate — как есть.
-    assert rtb._to_rub_price(95.0, {"fx_rate": None}) == pytest.approx(95.0)
-    assert rtb._to_rub_price(95.0, {}) == pytest.approx(95.0)
-    # Мусор от SSP — не падаем, clamp решит.
-    assert rtb._to_rub_price("n/a", row) == "n/a"
+    assert float(rtb._clearing_price_rub(95.0, {"fx_rate": None, "price": 200.0})) == pytest.approx(95.0)
+    assert float(rtb._clearing_price_rub(95.0, {"price": 200.0})) == pytest.approx(95.0)
+    # Выше ставки (после конверсии) — clamp к ставке.
+    assert float(rtb._clearing_price_rub("5", row)) == pytest.approx(200.0)
+    # Мусор от SSP: деньги — отказ 400 (F-9); test=1 — пишем ставку.
+    with pytest.raises(HTTPException) as exc:
+        rtb._clearing_price_rub("n/a", row)
+    assert exc.value.status_code == 400
+    assert float(rtb._clearing_price_rub("n/a", row, strict=False)) == pytest.approx(200.0)
