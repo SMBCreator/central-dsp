@@ -10,7 +10,7 @@ import os
 import secrets
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from auth import current_user
@@ -266,11 +266,8 @@ async def revoke_token(partner_id: str, user: dict = Depends(require_admin)):
     )
     if result.endswith("0"):
         raise HTTPException(status_code=404, detail="SSP-партнёр не найден")
-    # Партнёр только что ушёл из фида — пусть КАЖДАЯ реплика Go перечитает, а не
-    # ждёт 30 с (F-8). Отзыв в БД уже состоялся, поэтому неполный результат не
-    # откатывает его: статус остаётся 204, а неполнота видна в заголовке и логе.
-    reloaded = await ssp_check.request_feed_reload()
-    return Response(status_code=204, headers={"X-Bidder-Reload": "complete" if reloaded else "incomplete"})
+    # Партнёр только что ушёл из фида — пусть Go перечитает, а не ждёт 30 с.
+    await ssp_check.request_feed_reload()
 
 
 # --- Автопроверка подключения ----------------------------------------------------

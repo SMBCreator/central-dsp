@@ -17,14 +17,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import logging
 import os
-import socket
 import time
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 log = logging.getLogger(__name__)
 
@@ -93,93 +90,16 @@ def go_bidder_caller(client=None):
 
 
 async def request_feed_reload(client=None) -> bool:
-    """Просит ВСЕ реплики Go немедленно перечитать фид (draft->testing должен
-    попасть в снапшот до проверки, а отзыв токена — вступить в силу сразу, а не
-    через 30 с). True только если перечитали все. Ошибка — не фатальна, но
-    неполный результат пишется в error-лог с адресами реплик (F-8)."""
-    ok, detail = await request_feed_reload_detail(client)
-    if not ok:
-        log.error("bidder feed reload incomplete: %s", detail)
+    """Просит Go немедленно перечитать фид (draft->testing должен попасть в
+    снапшот до проверки, а не через 30 с). Ошибка — не фатальна."""
+    ok, _ = await request_feed_reload_detail(client)
     return ok
-
-
-# Резолв имени сервиса не должен задерживать отзыв: нет ответа за секунду —
-# работаем с настроенным адресом как раньше.
-_DNS_TIMEOUT_SECONDS = 1.0
-
-
-def _is_ip_literal(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return True
-
-
-async def resolve_bidder_urls() -> list[str]:
-    """Базовые URL всех реплик bidder, которым нужно слать внутренние запросы.
-
-    1. BIDDER_URLS (через запятую) — явный список реплик; он главнее всего.
-    2. Иначе имя хоста из BIDDER_URL резолвится в адреса ВСЕХ реплик: embedded DNS
-       compose (и headless-сервис оркестратора) отдаёт A-запись на каждую реплику,
-       тогда как обычный запрос по имени попадает лишь на одну из них (F-8).
-    3. IP-литерал, localhost, ошибка или таймаут резолва — один настроенный URL.
-    """
-    explicit = [u.strip().rstrip("/") for u in os.environ.get("BIDDER_URLS", "").split(",") if u.strip()]
-    if explicit:
-        return list(dict.fromkeys(explicit))
-
-    parts = urlsplit(BIDDER_URL)
-    host = parts.hostname
-    if not host or host == "localhost" or _is_ip_literal(host):
-        return [BIDDER_URL]
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    try:
-        infos = await asyncio.wait_for(
-            asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM),
-            timeout=_DNS_TIMEOUT_SECONDS,
-        )
-    except (OSError, asyncio.TimeoutError):
-        return [BIDDER_URL]
-    addrs = {info[4][0] for info in infos}
-    # Dual-stack: одна реплика не должна считаться двумя (IPv4 и IPv6 одного контейнера).
-    v4 = sorted(a for a in addrs if ":" not in a)
-    chosen = v4 or sorted(addrs)
-    if not chosen:
-        return [BIDDER_URL]
-    urls = []
-    for addr in chosen:
-        netloc_host = f"[{addr}]" if ":" in addr else addr
-        urls.append(urlunsplit((parts.scheme, f"{netloc_host}:{port}", parts.path.rstrip("/"), "", "")))
-    return urls
-
-
-async def _reload_one(c, base_url: str, token: str) -> tuple[str, bool, str]:
-    import httpx
-
-    label = urlsplit(base_url).netloc or base_url
-    try:
-        r = await c.post(f"{base_url}/internal/feed/reload", headers={INTERNAL_CHECK_HEADER: token})
-    except httpx.HTTPError as e:
-        return label, False, f"биддер недоступен: {type(e).__name__}"
-    if r.status_code == 200:
-        return label, True, ""
-    detail = ""
-    try:
-        detail = str((r.json() or {}).get("error") or "")
-    except ValueError:
-        pass
-    return label, False, f"HTTP {r.status_code}" + (f": {detail}" if detail else "")
 
 
 async def request_feed_reload_detail(client=None) -> tuple[bool, str]:
     """То же, но с причиной отказа (audit R-02): Go возвращает 502 + error, если
     рефреш реально не удался, — проверка SSP показывает это вместо загадочного
-    «No-bid: нет активной кампании».
-
-    Запрос уходит на каждую реплику bidder параллельно (resolve_bidder_urls) и
-    считается успешным, только если ответили все. При одной реплике текст
-    причины прежний; при нескольких — «адрес: причина» по каждой упавшей."""
+    «No-bid: нет активной кампании»."""
     import httpx
 
     token = os.environ.get("RTB_API_TOKEN", "")
@@ -188,19 +108,21 @@ async def request_feed_reload_detail(client=None) -> tuple[bool, str]:
     own = client is None
     c = client or httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=1.0))
     try:
-        urls = await resolve_bidder_urls()
-        results = await asyncio.gather(*(_reload_one(c, u, token) for u in urls))
+        try:
+            r = await c.post(f"{BIDDER_URL}/internal/feed/reload", headers={INTERNAL_CHECK_HEADER: token})
+        except httpx.HTTPError as e:
+            return False, f"биддер недоступен: {type(e).__name__}"
+        if r.status_code == 200:
+            return True, ""
+        detail = ""
+        try:
+            detail = str((r.json() or {}).get("error") or "")
+        except ValueError:
+            pass
+        return False, f"HTTP {r.status_code}" + (f": {detail}" if detail else "")
     finally:
         if own:
             await c.aclose()
-    failed = [(label, detail) for label, ok, detail in results if not ok]
-    if not failed:
-        return True, ""
-    if len(results) == 1:
-        return False, failed[0][1]
-    reached = len(results) - len(failed)
-    listing = "; ".join(f"{label}: {detail}" for label, detail in failed)
-    return False, f"перечитали {reached} из {len(results)} реплик: {listing}"
 
 
 # --- Чистые функции ---------------------------------------------------------
