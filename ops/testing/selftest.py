@@ -233,6 +233,96 @@ class SelfTest(unittest.TestCase):
         finally:
             os.environ.pop("CENTRALDSP_TEST_MODE", None)
 
+    def test_stand_revoke_detects_lagging_replica(self):
+        """SSP-10 на репликах: мгновенный отзыв везде = PASS; отстающая реплика = FAIL."""
+        import stand_revoke
+        from seed_stand import Api
+
+        def run_revoke(lag_b):
+            state = {"revoked_at": None, "tokens": []}
+
+            class FakeApi(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def _send(self, code, obj=None, headers=None):
+                    body = json.dumps(obj).encode() if obj is not None else b""
+                    self.send_response(code)
+                    for k, v in (headers or {}).items():
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def _route(self):
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    p = self.path
+                    if self.command == "POST" and p == "/supply-partners":
+                        return self._send(201, {"id": "pid-1", "endpoint_key": "EK"})
+                    if self.command == "POST" and p.endswith("/token"):
+                        tok = f"tok-{len(state['tokens'])}"
+                        state["tokens"].append(tok)
+                        return self._send(200, {"token": tok})
+                    if self.command == "PATCH":
+                        return self._send(200, {})
+                    if self.command == "DELETE" and p.endswith("/token"):
+                        state["revoked_at"] = time.monotonic()
+                        return self._send(204, headers={"X-Bidder-Reload": "complete"})
+                    if self.command == "DELETE":
+                        return self._send(204)
+                    self._send(404)
+
+                do_POST = do_PATCH = do_DELETE = _route
+
+            def bidder_handler(lag):
+                class Bidder(BaseHTTPRequestHandler):
+                    def log_message(self, *a):
+                        pass
+
+                    def do_POST(self):
+                        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                        t = state["revoked_at"]
+                        revoked = t is not None and time.monotonic() - t >= lag
+                        known = self.headers.get("X-CentralDSP-Token") in state["tokens"]
+                        code = 204 if known and not revoked else 403
+                        self.send_response(code)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                return Bidder
+
+            servers = [ThreadingHTTPServer(("127.0.0.1", 0), h) for h in (FakeApi, bidder_handler(0.0), bidder_handler(lag_b))]
+            for s in servers:
+                threading.Thread(target=s.serve_forever, daemon=True).start()
+            try:
+                api = Api(f"http://127.0.0.1:{servers[0].server_port}")
+                bidders = [f"http://127.0.0.1:{s.server_port}" for s in servers[1:]]
+                return stand_revoke.measure(api, bidders, "selftest", observe_s=4.0, warmup_s=5.0)
+            finally:
+                for s in servers:
+                    s.shutdown()
+                    s.server_close()
+
+        ok = run_revoke(0.0)
+        self.assertEqual(ok.status, PASS, ok.detail)
+        slow = run_revoke(2.0)  # реплика B ещё 2 с принимает отозванный токен: > REVOKE_DEADLINE_S
+        self.assertEqual(slow.status, FAIL, slow.detail)
+        self.assertGreater(max(v for v in slow.evidence["seconds_to_reject"].values() if v is not None), 1.0)
+
+    def test_stand_revoke_guards(self):
+        import stand_revoke
+        os.environ.pop("CENTRALDSP_TEST_MODE", None)
+        two = ["--bidder", "http://127.0.0.1:1", "--bidder", "http://127.0.0.1:2", "--run-id", "x"]
+        self.assertEqual(stand_revoke.main(["--api-url", "http://127.0.0.1:9", *two]), 2)
+        os.environ["CENTRALDSP_TEST_MODE"] = "1"
+        try:
+            self.assertEqual(stand_revoke.main(["--api-url", "https://prod.example.com", *two]), 2)
+            self.assertEqual(stand_revoke.main(["--api-url", "http://127.0.0.1:9", "--bidder", "http://127.0.0.1:1",
+                                                "--run-id", "x"]), 2)
+            self.assertEqual(stand_revoke.main(["--api-url", "http://127.0.0.1:9", "--bidder", "http://127.0.0.1:1",
+                                                "--bidder", "http://203.0.113.5:2", "--run-id", "x"]), 2)
+        finally:
+            os.environ.pop("CENTRALDSP_TEST_MODE", None)
+
     def test_audit_parser_reads_ids(self):
         audit = Path(__file__).resolve().parents[2] / "docs" / "audit" / "pre_ssp_test_audit.md"
         if not audit.is_file():
