@@ -93,6 +93,47 @@ class TestClampClearingPrice:
             clamp_clearing_price(bad, self.BID)
         assert getattr(exc.value, "reason", None) == "non_numeric"
 
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "AUDIT",                       # OpenRTB-значение «цена скрыта» от биржи
+            "${AUCTION_PRICE:B64}",        # вариант макроса с шифрованием: НЕ наш неподставленный ${AUCTION_PRICE}
+            "${AUCTION_PRICE:ENC}",
+            "${AUCTION_BID_ID}",           # чужой макрос в поле цены
+            "d2hhdGV2ZXI-_A==",            # base64/зашифрованная цена
+            "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            "\u0663.5",                    # цифра другого алфавита: Decimal принял бы как 3.5
+            "1_000",                       # разделитель разрядов, который принимает Decimal
+            "1e5x", "0x1p3", "٣", "1 000", "5\x00", "$5", "€5",
+        ],
+    )
+    def test_price_formats_we_do_not_support_are_rejected_as_non_numeric(self, bad):
+        # Решение владельца (F-9): адаптеры форматов цены под конкретную SSP не в этом PR;
+        # такие значения дают понятный отказ (400 + метрика), а не 500 и не списание.
+        with pytest.raises(ValueError) as exc:
+            clamp_clearing_price(bad, self.BID)
+        assert getattr(exc.value, "reason", None) == "non_numeric"
+
+    def test_plain_unsubstituted_macro_is_still_silent(self):
+        # Только наш собственный ${AUCTION_PRICE} (в любой форме кодирования) = «цены нет».
+        for silent in ("${AUCTION_PRICE}", "%24%7BAUCTION_PRICE%7D", "$%7BAUCTION_PRICE%7D", " ${AUCTION_PRICE} "):
+            assert clamp_clearing_price(silent, self.BID) == self.BID, silent
+
+    def test_positive_number_too_large_for_decimal_is_clamped_not_rejected(self):
+        # Положительное число с немыслимым порядком — «выше ставки» (MON-08), отрицательное — отказ.
+        assert clamp_clearing_price("1e99999999999999999999", self.BID) == self.BID
+        with pytest.raises(ValueError):
+            clamp_clearing_price("-1e99999999999999999999", self.BID)
+        # Сверхмалое положительное — не «выше ставки», а нулевая цена.
+        with pytest.raises(ValueError) as exc:
+            clamp_clearing_price("1e-99999999999999999999", self.BID)
+        assert exc.value.reason == "non_positive"
+
+    def test_accepted_number_forms(self):
+        for ok, expected in (("2", Decimal("2")), ("+2.5", Decimal("2.5")), (".5", Decimal("0.5")),
+                             ("5.", self.BID), ("2.5E0", Decimal("2.5")), (" 2.5 ", Decimal("2.5")), ("2.5e-1", Decimal("0.25"))):
+            assert clamp_clearing_price(ok, self.BID) == expected, ok
+
     def test_fx_rate_applied_after_validation(self):
         # Цена приходит в валюте ответа; курс бида переводит в RUB, затем clamp к ставке.
         assert clamp_clearing_price("0.02", self.BID, fx_rate=90.0) == Decimal("1.8")

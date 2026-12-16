@@ -7,6 +7,7 @@ system boundary (OpenRTB JSON, query params) and converted immediately.
 Currency is RUB system-wide; bid prices are CPM (per 1000 impressions).
 """
 import os
+import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.parse import unquote
 
@@ -66,15 +67,23 @@ class InvalidClearingPrice(ValueError):
         self.reason = reason
 
 
+_OUR_MACRO = "${AUCTION_PRICE}"
+
+# Только ASCII: Decimal() принимает цифры других алфавитов и «1_000».
+_PLAIN_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
+
+
 def _is_silent(text: str) -> bool:
-    """Пустая строка или неподставленный макрос SSP: информации о цене нет.
+    """Пустая строка или НАШ неподставленный макрос ${AUCTION_PRICE}: информации о цене нет.
 
     Это не мусор: SSP при first price (at=1) может не подставлять цену. Поведение
     (списание по нашей ставке) не меняется до согласования с конкретной SSP.
+    Любой другой макрос (${AUCTION_PRICE:B64}, ${AUCTION_BID_ID}) - не пустая цена,
+    а значение в формате, который мы не поддерживаем: отказ non_numeric.
     """
     if not text:
         return True
-    return unquote(text).strip().startswith("${")
+    return unquote(text).strip() == _OUR_MACRO
 
 
 def clamp_clearing_price(reported, bid_price, fx_rate: float = 1.0) -> Decimal:
@@ -97,12 +106,20 @@ def clamp_clearing_price(reported, bid_price, fx_rate: float = 1.0) -> Decimal:
     text = str(reported).strip()
     if _is_silent(text):
         return bid
+    if not _PLAIN_NUMBER.fullmatch(text):
+        # NaN/inf - отдельная причина для метрик/логов; всё остальное (AUDIT, base64,
+        # шифрованная цена, чужие макросы, цифры других алфавитов) - не число.
+        if text.lstrip("+-").lower() in ("nan", "snan", "inf", "infinity"):
+            raise InvalidClearingPrice("non_finite", reported)
+        raise InvalidClearingPrice("non_numeric", reported)
     try:
         value = Decimal(text)
     except (InvalidOperation, ValueError):
-        raise InvalidClearingPrice("non_numeric", reported) from None
-    if not value.is_finite():
-        raise InvalidClearingPrice("non_finite", reported)
+        # Синтаксически верное число с немыслимым порядком: 1e99999999999999999999 - заведомо
+        # выше ставки (clamp), 1e-99999999999999999999 и отрицательные - не цена.
+        if text.startswith("-") or re.search(r"[eE]-\d+$", text):
+            raise InvalidClearingPrice("non_positive", reported) from None
+        return bid
     if value <= ZERO:
         raise InvalidClearingPrice("non_positive", reported)
     try:
