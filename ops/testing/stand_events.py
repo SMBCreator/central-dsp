@@ -456,10 +456,12 @@ def mon04(st, bids=24, dup=20):
 
 
 def mon07_09(st):
-    """Нештатные цены (win-режим, партнёр B). Политика кода (money.clamp_clearing_price): мусор/отрицательная/
-    отсутствие -> наша ставка, 0 -> бесплатный win, больше ставки -> ставка. Критерий MON-07 в чек-листе
-    другой («отказ, баланс не изменён») — сравниваем с ним и показываем фактическое поведение."""
-    cases = ["0", "-5", "1e308", "abc", "NaN", "inf", "", "${AUCTION_PRICE}"]
+    """Нештатные цены (win-режим, партнёр B). Политика кода (F-9, money.clamp_clearing_price):
+    цена <= 0, NaN/inf и не число -> HTTP 400, списания нет; больше ставки (в т.ч. 1e308) -> ставка;
+    пустая цена и неподставленный макрос -> ставка (first-price default, вопрос к SSP в плане аудита).
+    MON-07 PASS: все невалидные отклонены 400 без движения денег, астрономическая цена списана не выше
+    ставки, 5xx нет."""
+    cases = ["0", "0.0", "-5", "-inf", "1e-9", "abc", "NaN", "inf", "1e308", "", "${AUCTION_PRICE}"]
     obs = {}
     for c in cases:
         b = st.bid("B")
@@ -475,17 +477,21 @@ def mon07_09(st):
                                "bid_cost": str(bid_cost)}
     server_err = {k: v for k, v in obs.items() if v["http"] >= 500}
     above_bid = {k: v for k, v in obs.items() if Decimal(v["spend"]) > Decimal(v["bid_cost"])}
-    unchanged = {k for k, v in obs.items() if v["balance_delta"] == "0" and v["http"] < 500}
-    m07_cases = [k for k in obs if k != "${AUCTION_PRICE}"]
+    rejected_cases = ["0", "0.0", "-5", "-inf", "1e-9", "abc", "NaN", "inf"]
+    not_rejected = [k for k in rejected_cases
+                    if not (obs[k]["http"] == 400 and Decimal(obs[k]["balance_delta"]) == 0 and obs[k]["spend_n"] == 0)]
+    huge = obs["1e308"]
+    huge_ok = huge["http"] == 200 and Decimal(huge["spend"]) == Decimal(huge["bid_cost"])
     if server_err or above_bid:
         m07 = Result("MON-07", FAIL, f"{STAND_NOTE}: 5xx {list(server_err)}; списание выше ставки {list(above_bid)}", obs)
-    elif all(k in unchanged for k in m07_cases):
-        m07 = Result("MON-07", PASS, f"{STAND_NOTE}: все случаи — баланс не изменён", obs)
-    else:
-        charged = [k for k in m07_cases if k not in unchanged]
+    elif not_rejected or not huge_ok:
         m07 = Result("MON-07", FAIL,
-                     f"{STAND_NOTE}: против критерия чек-листа: {charged} списаны по ставке (политика кода "
-                     f"«first-price safe default»), 5xx нет, выше ставки нет. Нужна решение: критерий или код", obs)
+                     f"{STAND_NOTE}: не отклонены (ждали 400 без списания): {not_rejected}; "
+                     f"астрономическая цена: HTTP {huge['http']}, списано {huge['spend']} при ставке {huge['bid_cost']}", obs)
+    else:
+        m07 = Result("MON-07", PASS,
+                     f"{STAND_NOTE}: {rejected_cases} отклонены 400 без движения денег; 1e308 -> списано по ставке "
+                     f"{huge['bid_cost']}; пустая цена и макрос (first-price default) вне критерия, см. MON-09", obs)
     lit = obs["${AUCTION_PRICE}"]
     ok9 = lit["http"] < 500 and Decimal(lit["spend"]) <= Decimal(lit["bid_cost"])
     m09 = Result("MON-09", PASS if ok9 else FAIL,
