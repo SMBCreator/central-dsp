@@ -60,6 +60,16 @@ PASS не ставится без контракта SSP), DEP-07 (схема, �
 `NOT TESTED`, а не `PASS`. Без `--stand-file` сценарии SSP-03/05/06/08 и ORD-02 дают `NOT TESTED`.
 Остальные пункты аудита без автоматизации отмечаются как `NOT TESTED`; флаг `--strict` включает их в итоговый код выхода.
 
+## Стенд в GitHub Actions (`.github/workflows/stand.yml`)
+
+Полный compose-стек из исходников с `--scale bidder-go=2` на эфемерном раннере (без секретов, трафик только на
+`127.0.0.1`): selftest, проверка, что backend резолвит `bidder-go` в два адреса, `seed_stand.py`, `stand_revoke.py`
+(SSP-10 на настоящих репликах, F-8), `stand_events.py` (EVT-02/03/04, MON-01/02/03/04/07/09/17, `test=0` на
+искусственных деньгах) и скан токенов партнёров в логах стека (SSP-09). Отчёты (JSON, логи compose) сохраняются
+артефактом `stand-reports`, токены партнёров в него не попадают. Запускается на PR (по путям) и вручную
+(`workflow_dispatch`). Файлы: `ops/tests/compose.ci-stand.yml`, `ops/tests/stand.env`. Пройденное здесь = 🟡.
+Нагрузка (N) и аварии (O) в workflow не запускаются; Playwright и k6 добавляются отдельными PR.
+
 ## Коды выхода
 
 | exit | Значение |
