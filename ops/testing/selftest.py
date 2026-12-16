@@ -323,6 +323,104 @@ class SelfTest(unittest.TestCase):
         finally:
             os.environ.pop("CENTRALDSP_TEST_MODE", None)
 
+    # --- env_check: ENV-01..05 (хорошая фикстура = PASS, каждое нарушение = FAIL) ---------------------------
+    @staticmethod
+    def _compose_cfg():
+        proj = "centraldsp-ci-stand-42"
+        return {
+            "name": proj,
+            "volumes": {"postgres_data": {"name": f"{proj}_postgres_data"}, "uploads_data": {"name": f"{proj}_uploads_data"}},
+            "networks": {"centraldsp": {"name": f"{proj}-network"}},
+            "services": {
+                "postgres": {"environment": {"POSTGRES_DB": "centraldsp_ci_stand"},
+                             "ports": [{"host_ip": "127.0.0.1", "published": "15432", "target": 5432}],
+                             "volumes": [{"type": "volume", "source": "postgres_data"}]},
+                "bidder-go": {"ports": [{"host_ip": "127.0.0.1", "published": "18090-18091", "target": 8090}]},
+                "backend": {"volumes": [{"type": "volume", "source": "uploads_data"}]},
+            },
+        }
+
+    def test_env01_isolation_good_and_each_violation(self):
+        import copy
+        import env_check
+        good = self._compose_cfg()
+        self.assertEqual(env_check.check_env01(good).status, PASS)
+
+        def broken(mutate):
+            c = copy.deepcopy(good)
+            mutate(c)
+            return env_check.check_env01(c)
+
+        cases = {
+            "prod project name": lambda c: c.update(name="centraldsp"),
+            "volume outside project": lambda c: c["volumes"]["postgres_data"].update(name="centraldsp_postgres_data"),
+            "network outside project": lambda c: c["networks"]["centraldsp"].update(name="centraldsp_default"),
+            "external network": lambda c: c["networks"]["centraldsp"].update(external=True),
+            "external volume": lambda c: c["volumes"]["uploads_data"].update(external=True),
+            "production DB name": lambda c: c["services"]["postgres"]["environment"].update(POSTGRES_DB="centraldsp"),
+            "public port": lambda c: c["services"]["bidder-go"]["ports"].append({"host_ip": "0.0.0.0", "published": "8090"}),
+            "bind mount": lambda c: c["services"]["backend"]["volumes"].append({"type": "bind", "source": "/srv/app"}),
+            "container_name": lambda c: c["services"]["backend"].update(container_name="backend"),
+        }
+        for label, mutate in cases.items():
+            self.assertEqual(broken(mutate).status, FAIL, label)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(env_check.check_env01(good, d).status, PASS)
+            Path(d, ".env").write_text("X=1\n")
+            self.assertEqual(env_check.check_env01(good, d).status, FAIL)
+
+    def test_env02_real_stand_env_passes_and_violations_fail(self):
+        import env_check
+        root = Path(__file__).resolve().parents[2]
+        stand = env_check.parse_env((root / "ops/tests/stand.env").read_text())
+        example = (root / ".env.example").read_text()
+        res = env_check.check_env02(stand, example)
+        self.assertEqual(res.status, PASS, res.detail)
+        self.assertNotIn(stand["SESSION_SECRET"], json.dumps(res.__dict__, ensure_ascii=False))  # значения не утекают
+        bad_marker = dict(stand, SESSION_SECRET="real-looking-secret-value-0123456789abcdefghij")
+        short = dict(stand, CRON_SECRET="not-a-secret")
+        same = dict(stand, CRON_SECRET=stand["SESSION_SECRET"])
+        from_example = dict(stand, POSTGRES_PASSWORD="not-a-secret-" + "x" * 30)
+        for label, env, ex in (("no marker", bad_marker, example), ("short", short, example), ("duplicate", same, example),
+                               ("equals example", from_example, "POSTGRES_PASSWORD=" + from_example["POSTGRES_PASSWORD"] + "\n")):
+            self.assertEqual(env_check.check_env02(env, ex).status, FAIL, label)
+        self.assertEqual(env_check.check_env02({"APP_ENV": "dev"}, example).status, NOT_TESTED)
+
+    def test_env03_every_entity_carries_run_id(self):
+        import env_check
+        ok_rows = [("advertisers", "cdsp-test ci1 adv"), ("users", "stand-admin-ci1@stand.centraldsp.dev"),
+                   ("supply_partners", "cdsp-test ci1r ssp10-replicas")]
+        self.assertEqual(env_check.check_env03(ok_rows, "ci1").status, PASS)
+        self.assertEqual(env_check.check_env03(ok_rows + [("campaigns", "Рабочая кампания")], "ci1").status, FAIL)
+        self.assertEqual(env_check.check_env03(ok_rows, "ci2").status, FAIL)  # чужой run_id
+        self.assertEqual(env_check.check_env03([], "ci1").status, NOT_TESTED)
+        self.assertEqual(env_check.check_env03(ok_rows, "").status, NOT_TESTED)
+
+    def test_env04_no_external_integrations_and_names_only(self):
+        import env_check
+        clean = {"APP_ENV": True, "ORD_OZON_API_KEY": False, "SMTP_HOST": False, "ALERT_WEBHOOK_SECRET": False,
+                 "RTB_API_TOKEN": True, "EVENT_TOKEN_SECRET": True}
+        self.assertEqual(env_check.check_env04(clean).status, PASS)
+        for name in ("ORD_OZON_API_KEY", "SMTP_HOST", "SMTP_PASSWORD", "AI_GATEWAY_API_KEY", "STRIPE_SECRET_KEY",
+                     "ALERT_WEBHOOK_SECRET", "SENTRY_DSN", "YOOKASSA_SHOP_ID"):
+            res = env_check.check_env04(dict(clean, **{name: True}))
+            self.assertEqual(res.status, FAIL, name)
+            self.assertIn(name, res.detail)
+        self.assertEqual(env_check.check_env04({}).status, NOT_TESTED)
+
+    def test_env05_report_reproducibility(self):
+        import env_check
+        good = {"commit_sha": "a" * 40, "images": {"backend": "sha256:" + "b" * 64}}
+        self.assertEqual(env_check.check_env05(good).status, PASS)
+        for bad in ({}, {"commit_sha": "abc", "images": good["images"]}, {"commit_sha": "a" * 40, "images": {}},
+                    {"commit_sha": "a" * 40, "images": {"backend": "latest"}}):
+            self.assertEqual(env_check.check_env05(bad).status, FAIL)
+
+    def test_env_check_cli_guard_rejects_non_stand_dsn(self):
+        import env_check
+        self.assertEqual(env_check.main(["--dsn", "postgresql://u@db.example.com/centraldsp", "--run-id", "x"]), 2)
+        self.assertEqual(env_check.main(["--dsn", "postgresql://u@127.0.0.1/centraldsp", "--run-id", "x"]), 2)
+
     def test_audit_parser_reads_ids(self):
         audit = Path(__file__).resolve().parents[2] / "docs" / "audit" / "pre_ssp_test_audit.md"
         if not audit.is_file():

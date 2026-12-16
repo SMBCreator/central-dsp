@@ -103,6 +103,34 @@ jobs:
             --run-id "${STAND_RUN_ID}e" \
             --only evt02 --only evt03 --only evt04_mon03 --only mon01_02 --only mon04 --only mon07_09 --only mon17 \
             --json-out /tmp/stand-reports/events.json
+      - name: "Изоляция стенда (env_check.py: ENV-01..05)"
+        if: always() && steps.seed.outcome == 'success'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -a; . ops/tests/stand.env; set +a
+          # Только имена переменных и флаг set/empty: значения в файлы не пишем.
+          for svc in backend scheduler; do
+            docker compose exec -T "$svc" env | awk -F= 'NF {print $1 "=" (length($0) > length($1) + 1 ? "set" : "empty")}'
+          done | sort -u > /tmp/stand-private/container-env.flags
+          docker compose config --format json > /tmp/stand-private/compose-config.json
+          python - <<'PY' > /tmp/stand-reports/meta.json
+          import json, os, subprocess
+          def sh(*a):
+              return subprocess.check_output(a, text=True).strip()
+          images = {}
+          for svc in ("postgres", "redis", "backend", "scheduler", "bidder-go"):
+              cid = sh("docker", "compose", "ps", "-q", svc).splitlines()[0]
+              images[svc] = sh("docker", "inspect", "--format", "{{.Image}}", cid)
+          print(json.dumps({"commit_sha": os.environ["HEAD_SHA"], "run_id": os.environ["STAND_RUN_ID"], "images": images}, indent=2))
+          PY
+          python ops/testing/env_check.py \
+            --compose-json /tmp/stand-private/compose-config.json \
+            --env-file ops/tests/stand.env --example-env .env.example \
+            --container-env /tmp/stand-private/container-env.flags \
+            --meta-json /tmp/stand-reports/meta.json --repo-root . \
+            --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
+            --run-id "$STAND_RUN_ID" --json-out /tmp/stand-reports/env.json
       - name: "Диагностика стека"
         if: always() && steps.up.outcome != 'skipped'
         run: |
@@ -127,7 +155,7 @@ jobs:
           {
             echo "### Stand: compose, 2 реплики bidder-go"
             echo
-            for f in ssp10-revoke events; do
+            for f in env ssp10-revoke events; do
               test -f /tmp/stand-reports/$f.json || continue
               python - "$f" <<'PY'
           import json, sys
@@ -150,3 +178,13 @@ jobs:
       - name: "Remove stack"
         if: always()
         run: docker compose down -v --remove-orphans || true
+      - name: "ENV-03, очистка: после down -v от проекта не осталось контейнеров, volumes и сетей"
+        if: always()
+        run: |
+          left=""
+          for kind in "ps -aq" "volume ls -q" "network ls -q"; do
+            ids="$(docker $kind --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
+            [ -z "$ids" ] || left="$left [$kind: $ids]"
+          done
+          if [ -n "$left" ]; then echo "::error::остатки проекта $COMPOSE_PROJECT_NAME:$left"; exit 1; fi
+          echo "проект $COMPOSE_PROJECT_NAME удалён полностью" | tee -a "$GITHUB_STEP_SUMMARY"
