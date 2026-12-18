@@ -99,12 +99,15 @@ test('CRE-06 (частично): HTML5-превью в кабинете изол
     await next(page, 'шаг 4 бюджет')
 
     console.log('CRE-06: выбор страны')
-    await dump(page, 'перед выбором стран')
-    await page.getByRole('button', { name: /Выберите страны/ }).click({ timeout: 10_000 })
-    await dump(page, 'открыт выбор стран')
-    await page.getByPlaceholder('Страна').fill('Герма', { timeout: 10_000 })
-    await page.getByText(/Германия/).first().click({ timeout: 10_000 })
-    await page.getByRole('button', { name: /Применить|Готово|Сохранить/ }).first().click({ timeout: 10_000 })
+    // Справочник мест на стенде может быть пуст; в мастере проверяется только превью, поэтому поиск мест подменён.
+    await page.route(/\/geo\/places\/search/, (route) =>
+      route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({ items: [{ id: 990001, type: 'country', name_ru: 'Казахстан', name_en: 'Kazakhstan', country_iso: 'KZ', path: 'Казахстан', population: 1 }], has_more: false }),
+      }),
+    )
+    await page.getByLabel('Поиск места по справочнику').fill('Казах', { timeout: 10_000 })
+    await page.getByRole('button', { name: 'Включить' }).first().click({ timeout: 10_000 })
     await next(page, 'шаг 5 таргетинг')
 
     await page.getByLabel('Подтип').selectOption('html5')
