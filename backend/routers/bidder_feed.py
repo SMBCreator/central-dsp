@@ -16,6 +16,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 import domain_categories
 import fx
+from business_day import business_date
 from adomain import effective_adomain
 import geo_v2
 from db import get_pool
@@ -105,8 +106,8 @@ async def campaigns_feed(authorization: str | None = Header(default=None)):
                fxs.value AS fx_markup_percent
         FROM line_items li
         JOIN campaigns c ON c.id = li.campaign_id AND c.status = 'active'
-             AND (c.start_date IS NULL OR c.start_date <= CURRENT_DATE)
-             AND (c.end_date IS NULL OR c.end_date >= CURRENT_DATE)
+             AND (c.start_date IS NULL OR c.start_date <= $1::date)
+             AND (c.end_date IS NULL OR c.end_date >= $1::date)
              AND (c.total_budget <= 0 OR c.spent_total < c.total_budget)
         JOIN advertisers adv ON adv.id = c.advertiser_id AND adv.status = 'active' AND adv.balance > 0
         JOIN creatives cr ON cr.campaign_id = c.id AND cr.status = 'approved'
@@ -115,7 +116,9 @@ async def campaigns_feed(authorization: str | None = Header(default=None)):
         LEFT JOIN app_settings fxs ON fxs.user_id = li.user_id AND fxs.key = 'fx_markup_percent'
         WHERE li.status = 'active' AND li.bid_price > 0
         {feed_gate_sql()}
-        """
+        """,
+        # Окно кампании считается по бизнес-дню МСК (business_day), а не по часам БД (UTC): F-11.
+        business_date(),
     )
     out = []
     for r in cands:
