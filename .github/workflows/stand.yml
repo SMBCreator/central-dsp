@@ -118,12 +118,13 @@ jobs:
         if: always() && steps.seed.outcome == 'success'
         with:
           node-version: "22"
-      - name: "Playwright: установка (ops/testing/e2e, lock-файл)"
+      - name: "Playwright: зависимости (ops/testing/e2e, lock-файл) и Chrome раннера"
         if: always() && steps.seed.outcome == 'success'
         working-directory: ops/testing/e2e
         run: |
           npm ci --no-audit --no-fund
-          npx playwright install --with-deps chromium
+          # Playwright не поддерживает ubuntu-latest (26.04) для своих сборок браузера: берём Chrome образа раннера.
+          google-chrome --version
       - name: "E2E (Playwright): CRE-04, MAC-06, MAC-11, MAC-12"
         id: e2e
         if: always() && steps.seed.outcome == 'success'

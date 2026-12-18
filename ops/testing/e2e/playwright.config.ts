@@ -16,6 +16,7 @@ export default defineConfig({
   globalSetup: './tests/global-setup.ts',
   use: {
     headless: true,
+    channel: 'chrome',
     screenshot: 'only-on-failure',
     trace: 'off',
   },
