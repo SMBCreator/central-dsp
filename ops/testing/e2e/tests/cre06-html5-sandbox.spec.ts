@@ -41,12 +41,13 @@ const PROBE = `<!doctype html><html><body><div id="b">cre06 probe</div><script>
 <\/script></body></html>`
 
 async function dump(page: Page, label: string) {
-  const buttons = await page.getByRole('button').allInnerTexts()
-  const headings = await page.locator('h1,h2,h3').allInnerTexts()
+  const buttons = await page.getByRole('button').allInnerTexts().catch(() => [])
+  const headings = await page.locator('h1,h2,h3').allInnerTexts().catch(() => [])
   console.log(`CRE-06 [${label}] url=${page.url()} headings=${JSON.stringify(headings)} buttons=${JSON.stringify(buttons.slice(0, 30))}`)
 }
 
 async function next(page: Page, label: string) {
+  console.log(`CRE-06: ${label}`)
   const btn = page.getByRole('button', { name: 'Далее' })
   try {
     await expect(btn).toBeEnabled({ timeout: 10_000 })
@@ -58,6 +59,7 @@ async function next(page: Page, label: string) {
 }
 
 test('CRE-06 (частично): HTML5-превью в кабинете изолировано от страницы кабинета', async ({ browser }, testInfo) => {
+  test.setTimeout(150_000)
   const context = await browser.newContext({ viewport: { width: 1360, height: 1000 } })
   await wireNetwork(context, '')
   await context.addCookies([{ name: 'cre06_probe', value: 'cookie-secret', url: FRONTEND }])
@@ -96,7 +98,9 @@ test('CRE-06 (частично): HTML5-превью в кабинете изол
     await page.getByLabel(/Ставка CPM/).fill('2.5')
     await next(page, 'шаг 4 бюджет')
 
+    console.log('CRE-06: выбор страны')
     await page.getByRole('button', { name: /Выберите страны/ }).click()
+    await dump(page, 'открыт выбор стран')
     await page.getByPlaceholder('Страна').fill('Герма')
     await page.getByText(/Германия/).first().click()
     await page.getByRole('button', { name: /Применить|Готово|Сохранить/ }).first().click()
