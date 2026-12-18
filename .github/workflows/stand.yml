@@ -21,6 +21,7 @@ on:
       - "ops/tests/compose.ci-stand.yml"
       - "backend/**"
       - "bidder-go/**"
+      - "frontend/**"
       - "compose.yml"
 
 permissions:
@@ -58,7 +59,7 @@ jobs:
       - name: "Build and start stack (--scale bidder-go=2)"
         id: up
         run: |
-          docker compose up -d --build --wait --wait-timeout 300 --scale bidder-go=2 postgres redis backend scheduler bidder-go
+          docker compose up -d --build --wait --wait-timeout 300 --scale bidder-go=2 postgres redis backend scheduler bidder-go frontend
           docker compose ps
       - name: "Реплики bidder-go и DNS-резолв имени из backend"
         if: steps.up.outcome == 'success'
@@ -113,6 +114,35 @@ jobs:
             --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
             --admin-email "stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" --admin-password 'Stand-Seed-Pass-2026!' \
             --run-id "${STAND_RUN_ID}d" --json-out /tmp/stand-reports/targeting.json
+      - uses: actions/setup-node@v4
+        if: always() && steps.seed.outcome == 'success'
+        with:
+          node-version: "22"
+      - name: "Playwright: установка (ops/testing/e2e, lock-файл)"
+        if: always() && steps.seed.outcome == 'success'
+        working-directory: ops/testing/e2e
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: "E2E (Playwright): CRE-04, MAC-06, MAC-11, MAC-12"
+        id: e2e
+        if: always() && steps.seed.outcome == 'success'
+        working-directory: ops/testing/e2e
+        run: |
+          set -a; . ../../tests/stand.env; set +a
+          export E2E_ADMIN_EMAIL="stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" E2E_ADMIN_PASSWORD='Stand-Seed-Pass-2026!' E2E_INTERNAL_TOKEN="$RTB_API_TOKEN"
+          npx playwright test ad-render.spec.ts
+      - name: "CRE-03: файл доступен после перезапуска backend"
+        if: always() && steps.seed.outcome == 'success'
+        working-directory: ops/testing/e2e
+        run: |
+          set -a; . ../../tests/stand.env; set +a
+          export E2E_ADMIN_EMAIL="stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" E2E_ADMIN_PASSWORD='Stand-Seed-Pass-2026!' E2E_INTERNAL_TOKEN="$RTB_API_TOKEN"
+          export E2E_JSON_OUT=/tmp/stand-reports/e2e-cre03.json
+          E2E_PHASE=prepare npx playwright test cre03-persistence.spec.ts
+          (cd "$GITHUB_WORKSPACE" && docker compose restart backend)
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:18000/health >/dev/null 2>&1 && break; sleep 2; done
+          E2E_PHASE=verify npx playwright test cre03-persistence.spec.ts
       - name: "Изоляция стенда (env_check.py: ENV-01..05)"
         if: always() && steps.seed.outcome == 'success'
         env:
@@ -172,6 +202,23 @@ jobs:
           d = json.load(open(f"/tmp/stand-reports/{sys.argv[1]}.json"))
           for r in d["results"]:
               print(f"- **{r['status']}** `{r['id']}`: {r['detail'][:300]}")
+          PY
+            done
+            for f in e2e e2e-cre03; do
+              test -f /tmp/stand-reports/$f.json || continue
+              python - "$f" <<'PY'
+          import json, sys
+          d = json.load(open(f"/tmp/stand-reports/{sys.argv[1]}.json"))
+          def walk(s):
+              for sp in s.get("specs", []):
+                  st = "PASS" if sp["ok"] else "FAIL"
+                  if all(r["status"] == "skipped" for t in sp["tests"] for r in t["results"]):
+                      st = "SKIP"
+                  print(f"- **{st}** `{sp['title'][:160]}` (Playwright)")
+              for c in s.get("suites", []):
+                  walk(c)
+          for s in d.get("suites", []):
+              walk(s)
           PY
             done
             echo

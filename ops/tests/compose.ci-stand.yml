@@ -27,6 +27,10 @@ services:
     env_file: !override
       - path: ops/tests/stand.env
         required: true
+  frontend:
+    # Next.js кабинет для Playwright (E2E, задача 2 плана аудита); /api/* он проксирует в backend по сети compose.
+    ports: !override
+      - "127.0.0.1:${STAND_FRONTEND_PORT:-13000}:3000"
   bidder-go:
     ports: !override
       - "127.0.0.1:18090-18091:8090"
