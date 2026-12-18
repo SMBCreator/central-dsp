@@ -109,9 +109,14 @@ test('CRE-06 (частично): HTML5-превью в кабинете изол
     await page.getByLabel('Поиск места по справочнику').fill('Казах', { timeout: 10_000 })
     await page.getByRole('button', { name: 'Включить' }).first().click({ timeout: 10_000 })
     await next(page, 'шаг 5 таргетинг')
+    await page.waitForTimeout(500)
 
-    await page.getByLabel('Подтип').selectOption('html5')
-    await page.getByLabel(/HTML5-код/).fill(PROBE)
+    console.log('CRE-06: шаг креативов')
+    await page.getByText('Добавить вручную').click({ timeout: 10_000 })
+    await dump(page, 'шаг креативов')
+    await page.getByLabel('Подтип').selectOption('html5', { timeout: 10_000 })
+    await dump(page, 'подтип html5')
+    await page.getByLabel(/HTML5/).last().fill(PROBE, { timeout: 10_000 })
   } catch (e) {
     await dump(page, 'мастер кампании')
     await page.screenshot({ path: testInfo.outputPath('cre06-wizard-failure.png'), fullPage: true })
