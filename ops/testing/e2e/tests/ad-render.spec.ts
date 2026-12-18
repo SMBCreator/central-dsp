@@ -71,7 +71,7 @@ async function clickThrough(page: import('@playwright/test').Page, marker: strin
   return popup
 }
 
-test('CRE-04: баннер отображается в браузере, клик ведёт на landing', async ({ context }) => {
+test('CRE-04: баннер отображается в браузере, клик ведёт на landing', async ({ context }, testInfo) => {
   const { cr, file, marker } = await newCreative({})
   const { bid } = (await bidWith(stand, marker))!
   const { page, blocked, backendLog } = await render(context, bid.adm)
@@ -81,6 +81,7 @@ test('CRE-04: баннер отображается в браузере, кли�
   const size = await img.evaluate((el: HTMLImageElement) => ({ w: el.naturalWidth, h: el.naturalHeight, ok: el.complete }))
   expect(size, 'картинка реально декодирована браузером').toEqual({ w: 300, h: 250, ok: true })
   expect(file.width).toBe(300)
+  await testInfo.attach('banner', { body: await page.screenshot(), contentType: 'image/png' })
 
   const popup = await clickThrough(page, marker, blocked, bid.adm, backendLog)
   const landing = new URL(popup.url())
@@ -113,14 +114,23 @@ test('MAC-06: пиксели показа и клика вызываются в 
   expect(clkHit.params.toString()).not.toContain('CDSP_')
 })
 
-test('MAC-12: UTM-разметка попадает в итоговую ссылку перехода, спецсимволы закодированы', async ({ context }) => {
-  const click = `https://${LANDING_HOST}/promo?utm_source=cdsp&utm_medium=cpm&utm_campaign=\${CDSP_CAMPAIGN_ID}&utm_content=\${CDSP_CREATIVE_ID}&utm_term=a%20b%26c`
+// Каталог макросов bidder-go (internal/macros/macros.go, Names): все параметры идут в ссылку перехода.
+const ALL_MACROS = [
+  'BID_ID', 'AUCTION_ID', 'IMP_ID', 'CAMPAIGN_ID', 'GROUP_ID', 'CREATIVE_ID', 'SITE_ID', 'PUBLISHER_ID', 'PLACEMENT_ID',
+  'DOMAIN', 'BUNDLE', 'SSP_ID', 'COUNTRY', 'REGION', 'CITY', 'DEVICE_TYPE', 'OS', 'OS_VERSION', 'BROWSER', 'DEVICE_MAKE',
+  'DEVICE_MODEL', 'CARRIER', 'CONNECTION', 'LANGUAGE', 'AD_FORMAT', 'SIZE', 'WIDTH', 'HEIGHT', 'TIMESTAMP', 'CACHEBUSTER',
+]
+
+test('MAC-12: UTM-разметка попадает в итоговую ссылку перехода, все макросы каталога, спецсимволы закодированы', async ({ context }, testInfo) => {
+  const macroQuery = ALL_MACROS.map((m) => `m_${m.toLowerCase()}=\${CDSP_${m}}`).join('&')
+  const click = `https://${LANDING_HOST}/promo?utm_source=cdsp&utm_medium=cpm&utm_campaign=\${CDSP_CAMPAIGN_ID}&utm_content=\${CDSP_CREATIVE_ID}&utm_term=a%20b%26c&${macroQuery}`
   const { cr, marker } = await newCreative({ click_url: click })
   const { bid } = (await bidWith(stand, marker))!
   const { page, blocked, backendLog } = await render(context, bid.adm)
 
   const popup = await clickThrough(page, marker, blocked, bid.adm, backendLog)
   const u = new URL(popup.url())
+  await testInfo.attach('final-url', { body: u.href, contentType: 'text/plain' })
   expect(u.pathname).toBe('/promo')
   expect(u.searchParams.get('utm_source')).toBe('cdsp')
   expect(u.searchParams.get('utm_medium')).toBe('cpm')
@@ -128,6 +138,16 @@ test('MAC-12: UTM-разметка попадает в итоговую ссыл
   expect(u.searchParams.get('utm_content')).toBe(cr.id)
   expect(u.searchParams.get('utm_term')).toBe('a b&c')
   expect(u.href).not.toContain('CDSP_')
+  expect(u.href, 'пробел кодируется как %20, не «+»').not.toMatch(/[ +]/)
+  // Каждый макрос каталога присутствует как параметр (значение может быть пустым, если в запросе SSP его нет).
+  for (const m of ALL_MACROS) expect(u.searchParams.has(`m_${m.toLowerCase()}`), `параметр m_${m.toLowerCase()} отсутствует`).toBe(true)
+  expect(u.searchParams.get('m_creative_id')).toBe(cr.id)
+  expect(u.searchParams.get('m_campaign_id')).toBe(stand.campaign_id)
+  expect(u.searchParams.get('m_bid_id')).toBeTruthy()
+  expect(u.searchParams.get('m_width')).toBe('300')
+  expect(u.searchParams.get('m_height')).toBe('250')
+  expect(u.searchParams.get('m_timestamp')).toMatch(/^\d+$/)
+  expect(u.searchParams.get('m_cachebuster')).toBeTruthy()
 })
 
 test('MAC-11: после повторного одобрения новый пиксель попадает в разметку реального BidResponse', async () => {
