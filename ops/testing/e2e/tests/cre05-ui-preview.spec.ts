@@ -87,9 +87,10 @@ async function loginViaForm(page: Page) {
 }
 
 test('CRE-05: просмотр креатива в кабинете не порождает показов и запросов к RTB/пикселям', async ({ browser }, testInfo) => {
-  const banner = await seedCreative('banner', 'cre05 banner')
-  const native = await seedCreative('native', 'cre05 native')
-  const pending = await seedCreative('banner', 'cre05 pending', 'pending')
+  const names = { banner: `e2e ${stand.run_id} cre05 banner`, native: `e2e ${stand.run_id} cre05 native`, pending: `e2e ${stand.run_id} cre05 pending` }
+  const banner = await seedCreative('banner', names.banner)
+  await seedCreative('native', names.native)
+  const pending = await seedCreative('banner', names.pending, 'pending')
 
   const context = await browser.newContext({ viewport: { width: 1360, height: 900 } })
   await wireNetwork(context, '')
@@ -99,6 +100,11 @@ test('CRE-05: просмотр креатива в кабинете не пор�
 
   const before = await stableCounters()
   await loginViaForm(page)
+
+  // Положительный контроль детектора: запрос к приёмнику пикселей из этой же страницы попадает в журнал.
+  const controlAt = Date.now()
+  await page.evaluate((h) => fetch(`https://${h}/control.gif`, { mode: 'no-cors' }).catch(() => undefined), PIXEL_HOST)
+  expect(seen.some((s) => s.at >= controlAt && new URL(s.url).hostname === PIXEL_HOST), 'контроль: запрос к пиксельному хосту виден детектору').toBe(true)
 
   const opened: string[] = []
   const windows: { screen: string; from: number; to: number }[] = []
@@ -119,16 +125,16 @@ test('CRE-05: просмотр креатива в кабинете не пор�
   try {
     await page.goto(`${FRONTEND}/creatives`)
     await watch('creatives/banner', async () => {
-      await openThumb('cre05 banner')
+      await openThumb(names.banner)
       await expect(page.getByRole('dialog').locator(`img[src*="${banner.marker}"]`)).toBeVisible()
     })
     await watch('creatives/native', async () => {
-      await openThumb('cre05 native')
-      await expect(page.getByRole('dialog').getByText(`Заголовок cre05 native`)).toBeVisible()
+      await openThumb(names.native)
+      await expect(page.getByRole('dialog').getByText(`Заголовок ${names.native}`)).toBeVisible()
     })
     await page.goto(`${FRONTEND}/moderation`)
     await watch('moderation/banner', async () => {
-      await openThumb('cre05 pending')
+      await openThumb(names.pending)
       await expect(page.getByRole('dialog').locator(`img[src*="${pending.marker}"]`)).toBeVisible()
     })
   } catch (e) {
@@ -139,11 +145,14 @@ test('CRE-05: просмотр креатива в кабинете не пор�
   // Журнал запросов за всё время с первого открытия превью.
   const start = windows[0].from
   const inWindow = seen.filter((s) => s.at >= start)
+  console.log(`CRE-05: окон ${windows.length}, запросов за время просмотра ${inWindow.length}`)
   const forbidden = inWindow.filter((s) => {
     const u = new URL(s.url)
     return /\/rtb\//.test(u.pathname) || /\/(nurl|burl|imp|click|win)\b/.test(u.pathname) || WATCHED_HOSTS.includes(u.hostname)
   })
   const apiPaths = [...new Set(inWindow.filter((s) => new URL(s.url).pathname.startsWith('/api/')).map((s) => new URL(s.url).pathname))]
+  console.log(`CRE-05: открыто ${opened.join(', ')}; /api/* за окно: ${apiPaths.join(' ')}`)
+  console.log(`CRE-05: счётчики до ${JSON.stringify(before)}`)
   testInfo.annotations.push({ type: 'CRE-05 открыто превью', description: opened.join(', ') })
   testInfo.annotations.push({ type: 'CRE-05 /api/* за окно', description: apiPaths.join(' ') })
   expect(forbidden.map((s) => s.url), 'запросы к /api/rtb/*, nurl/burl, пикселям и landing за время просмотра').toEqual([])
