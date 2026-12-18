@@ -170,10 +170,19 @@ export type Hit = { host: string; path: string; params: URLSearchParams; at: num
 export async function wireNetwork(context: BrowserContext, adm: string) {
   const hits: Hit[] = []
   const blocked: string[] = []
+  const backendLog: string[] = []
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
     if (url.hostname === PUBLIC_HOST) {
       const resp = await context.request.fetch(BACKEND + url.pathname + url.search, { maxRedirects: 0, failOnStatusCode: false })
+      const location = resp.headers()['location']
+      backendLog.push(`${resp.status()} ${url.pathname} -> ${location ?? '-'}`)
+      if (resp.status() >= 300 && resp.status() < 400 && location) {
+        // Playwright не прогоняет цель 3xx-редиректа через route(): отдаём 200 с переходом на тот же Location,
+        // а реальный статус и Location ответа backend сохраняем в backendLog для проверки в тесте.
+        const target = JSON.stringify(location)
+        return route.fulfill({ status: 200, contentType: 'text/html', body: `<!doctype html><script>location.replace(${target})</script>` })
+      }
       return route.fulfill({ response: resp })
     }
     if (url.hostname === SSP_HOST) {
@@ -191,5 +200,5 @@ export async function wireNetwork(context: BrowserContext, adm: string) {
     blocked.push(url.href)
     return route.abort()
   })
-  return { hits, blocked }
+  return { hits, blocked, backendLog }
 }
