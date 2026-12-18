@@ -4,7 +4,7 @@ import { defineConfig } from '@playwright/test'
 // кампаний. Сеть браузера закрыта: всё, что не loopback, перехватывается в tests/stand.ts.
 export default defineConfig({
   testDir: './tests',
-  timeout: 90_000,
+  timeout: 45_000,
   expect: { timeout: 15_000 },
   workers: 1,
   fullyParallel: false,

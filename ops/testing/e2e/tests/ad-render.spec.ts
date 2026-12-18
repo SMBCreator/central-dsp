@@ -57,6 +57,18 @@ async function render(context: import('@playwright/test').BrowserContext, adm: s
   return { page, ...net }
 }
 
+async function clickThrough(page: import('@playwright/test').Page, marker: string, blocked: string[], adm: string) {
+  const link = page.locator(`a:has(img[src*="${marker}"])`)
+  const href = await link.getAttribute('href')
+  const [popup] = await Promise.all([page.waitForEvent('popup'), link.click()])
+  try {
+    await popup.waitForURL((u) => u.hostname === LANDING_HOST, { timeout: 15_000 })
+  } catch {
+    throw new Error(`переход не дошёл до landing: popup=${popup.url()} href=${href} blocked=${JSON.stringify(blocked)} adm=${adm.slice(0, 400)}`)
+  }
+  return popup
+}
+
 test('CRE-04: баннер отображается в браузере, клик ведёт на landing', async ({ context }) => {
   const { cr, file, marker } = await newCreative({})
   const { bid } = (await bidWith(stand, marker))!
@@ -68,8 +80,7 @@ test('CRE-04: баннер отображается в браузере, кли�
   expect(size, 'картинка реально декодирована браузером').toEqual({ w: 300, h: 250, ok: true })
   expect(file.width).toBe(300)
 
-  const [popup] = await Promise.all([page.waitForEvent('popup'), page.locator('a:has(img[src*="' + marker + '"])').click()])
-  await popup.waitForURL((u) => u.hostname === LANDING_HOST)
+  const popup = await clickThrough(page, marker, blocked, bid.adm)
   const landing = new URL(popup.url())
   expect(landing.pathname).toBe('/landing')
   expect(landing.searchParams.get('utm_source')).toBe('cdsp')
@@ -82,7 +93,7 @@ test('MAC-06: пиксели показа и клика вызываются в 
   const clk = `https://${PIXEL_HOST}/clk?cr=\${CDSP_CREATIVE_ID}&camp=\${CDSP_CAMPAIGN_ID}`
   const { cr, marker } = await newCreative({ imp_tracker_url: imp, click_tracker_url: clk })
   const { bid } = (await bidWith(stand, marker))!
-  const { page, hits } = await render(context, bid.adm)
+  const { page, hits, blocked } = await render(context, bid.adm)
 
   await expect.poll(() => hits.find((h) => h.path === '/imp'), { message: 'пиксель показа не вызван' }).toBeTruthy()
   const impHit = hits.find((h) => h.path === '/imp')!
@@ -92,8 +103,7 @@ test('MAC-06: пиксели показа и клика вызываются в 
   expect(impHit.params.toString()).not.toContain('CDSP_')
 
   expect(hits.find((h) => h.path === '/clk'), 'пиксель клика не должен сработать до клика').toBeUndefined()
-  const [popup] = await Promise.all([page.waitForEvent('popup'), page.locator(`a:has(img[src*="${marker}"])`).click()])
-  await popup.waitForURL((u) => u.hostname === LANDING_HOST)
+  await clickThrough(page, marker, blocked, bid.adm)
   await expect.poll(() => hits.find((h) => h.path === '/clk'), { message: 'пиксель клика не вызван' }).toBeTruthy()
   const clkHit = hits.find((h) => h.path === '/clk')!
   expect(clkHit.params.get('cr')).toBe(cr.id)
@@ -105,10 +115,9 @@ test('MAC-12: UTM-разметка попадает в итоговую ссыл
   const click = `https://${LANDING_HOST}/promo?utm_source=cdsp&utm_medium=cpm&utm_campaign=\${CDSP_CAMPAIGN_ID}&utm_content=\${CDSP_CREATIVE_ID}&utm_term=a%20b%26c`
   const { cr, marker } = await newCreative({ click_url: click })
   const { bid } = (await bidWith(stand, marker))!
-  const { page } = await render(context, bid.adm)
+  const { page, blocked } = await render(context, bid.adm)
 
-  const [popup] = await Promise.all([page.waitForEvent('popup'), page.locator(`a:has(img[src*="${marker}"])`).click()])
-  await popup.waitForURL((u) => u.hostname === LANDING_HOST)
+  const popup = await clickThrough(page, marker, blocked, bid.adm)
   const u = new URL(popup.url())
   expect(u.pathname).toBe('/promo')
   expect(u.searchParams.get('utm_source')).toBe('cdsp')
