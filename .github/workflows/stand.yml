@@ -144,6 +144,15 @@ jobs:
           (cd "$GITHUB_WORKSPACE" && docker compose up -d --no-deps --force-recreate backend)
           for i in $(seq 1 60); do curl -fsS http://127.0.0.1:18000/health >/dev/null 2>&1 && break; sleep 2; done
           E2E_PHASE=verify npx playwright test cre03-persistence.spec.ts
+      - name: "E2E (Playwright, кабинет): CRE-05 превью не считается показом"
+        id: e2e_ui
+        if: always() && steps.seed.outcome == 'success'
+        working-directory: ops/testing/e2e
+        run: |
+          set -a; . ../../tests/stand.env; set +a
+          export E2E_ADMIN_EMAIL="stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" E2E_ADMIN_PASSWORD='Stand-Seed-Pass-2026!' E2E_INTERNAL_TOKEN="$RTB_API_TOKEN"
+          export E2E_JSON_OUT=/tmp/stand-reports/e2e-ui.json
+          E2E_PHASE=ui npx playwright test cre05-ui-preview.spec.ts
       - name: "Изоляция стенда (env_check.py: ENV-01..05)"
         if: always() && steps.seed.outcome == 'success'
         env:
@@ -205,7 +214,7 @@ jobs:
               print(f"- **{r['status']}** `{r['id']}`: {r['detail'][:300]}")
           PY
             done
-            for f in e2e e2e-cre03; do
+            for f in e2e e2e-cre03 e2e-ui; do
               test -f /tmp/stand-reports/$f.json || continue
               python - "$f" <<'PY'
           import json, sys
