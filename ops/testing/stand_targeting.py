@@ -7,8 +7,8 @@
 каждый шаг возвращает состояние.
 
   TGT-01  статусы кампании draft/paused/completed/archived -> no-bid, active -> ставка (на всех репликах)
-  TGT-02  start_date/end_date относительно CURRENT_DATE сервера БД (день и граница дня; в evidence пишутся
-          TimeZone БД, её дата и дата МСК: см. находку F-11)
+  TGT-02  start_date/end_date относительно сегодняшней даты МСК (Europe/Moscow, F-11/#30); в evidence пишутся
+          дата МСК, дата UTC БД и TimeZone БД
   TGT-12  пауза кампании доходит до bidder БЕЗ принудительного reload не позже PROPAGATION_DEADLINE_S
   (изоляция: кампания сценария таргетируется на KZ, пробы идут из KAZ - чужие RU-кампании стенда не мешают)
   TGT-13  таргетинг, статус креатива (approve) и суточный бюджет группы меняют ставки в тот же срок
@@ -30,9 +30,10 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report import CONFIG, EXIT_CODES, FAIL, NOT_TESTED, PASS, Result, dump, overall  # noqa: E402
@@ -154,32 +155,55 @@ def tgt01_statuses(f):
                                       f"{len(steps)} шагов")]
 
 
-def tgt02_dates(f):
-    """Окно кампании по датам относительно CURRENT_DATE сервера БД (гранулярность - день)."""
-    today = f.val("SELECT CURRENT_DATE")
-    tz = f.val("SHOW TimeZone")
-    msk = f.val("SELECT (now() AT TIME ZONE 'Europe/Moscow')::date")
+MSK = ZoneInfo("Europe/Moscow")
+BASE_START, BASE_END = "2026-01-01", "2030-12-31"
+
+
+def msk_today(now=None):
+    """Сегодняшняя дата по бизнес-дню платформы (Europe/Moscow); `now` - для проверки самого расчёта в selftest."""
+    return (now or datetime.now(timezone.utc)).astimezone(MSK).date()
+
+
+def tgt02_plan(today):
+    """Шаги TGT-02: (подпись, изменения кампании, ожидание). `today` - дата МСК, от неё считаются все границы."""
     d = lambda x: x.isoformat()  # noqa: E731
-    base_start, base_end = "2026-01-01", "2030-12-31"
+    return [
+        ("start_date=завтра МСК", {"start_date": d(today + timedelta(days=1))}, "no-bid"),
+        ("start_date=сегодня МСК", {"start_date": d(today)}, "bid"),
+        ("end_date=вчера МСК", {"start_date": BASE_START, "end_date": d(today - timedelta(days=1))}, "no-bid"),
+        ("end_date=сегодня МСК", {"end_date": d(today)}, "bid"),
+        ("start_date=end_date=сегодня МСК", {"start_date": d(today), "end_date": d(today)}, "bid"),
+    ]
+
+
+def feed_window_open(start, end, today_msk):
+    """Правило фида после #30 (для проверки сценария в selftest): кампания в окне, если start <= сегодня МСК <= end."""
+    return date.fromisoformat(start) <= today_msk <= date.fromisoformat(end)
+
+
+def tgt02_dates(f):
+    """Окно кампании по датам относительно сегодняшней даты МСК (после F-11 фид считает по Europe/Moscow, не по часам БД)."""
+    today = msk_today()
+    pg_utc = f.val("SELECT CURRENT_DATE")
+    tz = f.val("SHOW TimeZone")
+    pg_msk = f.val("SELECT (now() AT TIME ZONE 'Europe/Moscow')::date")
     steps = [_step(f, "baseline", "bid")]
-    f.patch_campaign(start_date=d(today + timedelta(days=1)))
-    steps.append(_step(f, "start_date=завтра", "no-bid"))
-    f.patch_campaign(start_date=d(today))
-    steps.append(_step(f, "start_date=сегодня", "bid"))
-    f.patch_campaign(start_date=base_start, end_date=d(today - timedelta(days=1)))
-    steps.append(_step(f, "end_date=вчера", "no-bid"))
-    f.patch_campaign(end_date=d(today))
-    steps.append(_step(f, "end_date=сегодня", "bid"))
-    f.patch_campaign(start_date=base_start, end_date=base_end)
+    for label, fields, expect in tgt02_plan(today):
+        f.patch_campaign(**fields)
+        steps.append(_step(f, label, expect))
+    f.patch_campaign(start_date=BASE_START, end_date=BASE_END)
     steps.append(_step(f, "восстановлено", "bid"))
-    divergent = isinstance(today, date) and today != msk
-    extra = {"pg_timezone": tz, "pg_current_date": d(today), "msk_date": d(msk), "utc_and_msk_dates_differ_now": divergent,
-             "granularity": "день: CURRENT_DATE сервера БД; границы по секунде нет (campaigns.start_date/end_date - DATE)"}
-    res = _verdict("TGT-02", steps, f"границы start_date/end_date относительно CURRENT_DATE БД ({tz}) соблюдены на всех репликах",
-                   extra)
+    extra = {"msk_date_python": today.isoformat(), "msk_date_pg": pg_msk.isoformat(), "pg_timezone": tz,
+             "pg_current_date": pg_utc.isoformat(), "utc_and_msk_dates_differ_now": pg_utc != today,
+             "granularity": "день (campaigns.start_date/end_date - DATE); границы по секунде нет; граница 00:00 МСК: test_campaign_dates_msk_db (#30)"}
+    if msk_today() != today:
+        return [Result("TGT-02", NOT_TESTED, f"{STAND_NOTE}: во время сценария наступили новые сутки МСК, результат недостоверен, "
+                       "повторите запуск", extra)]
+    res = _verdict("TGT-02", steps, "кампания со start_date=end_date=сегодня МСК получает ставку, с end_date=вчера и start_date=завтра - "
+                   "no-bid, на всех репликах", extra)
     if res.status == PASS:
-        res.detail += (". Гранулярность - день (DATE), «граница секунды» из критерия неприменима; "
-                       "сравнение идёт с датой сервера БД (UTC), а бизнес-день платформы - МСК (находка F-11)")
+        res.detail += (f". Дата МСК {today.isoformat()}, дата UTC БД {pg_utc.isoformat()}; гранулярность - день (DATE), "
+                       "«граница секунды» неприменима, граница 00:00 МСК покрыта тестом #30")
     return [res]
 
 

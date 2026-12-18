@@ -448,6 +448,27 @@ class SelfTest(unittest.TestCase):
         self.assertNotEqual(stand_targeting.ISOLATED_COUNTRY, "RU")
         self.assertEqual(stand_targeting.PROPAGATION_DEADLINE_S, 35.0)           # 30 с тикер фида + 5 с запас: не ослаблять
 
+    def test_tgt02_dates_follow_moscow_day_with_negative_control(self):
+        import stand_targeting as st
+        from datetime import datetime, timezone
+
+        def mismatches(plan, feed_today):
+            return [label for label, fields, expect in plan
+                    if (expect == "bid") != st.feed_window_open(fields.get("start_date", st.BASE_START),
+                                                                fields.get("end_date", st.BASE_END), feed_today)]
+
+        # 22:30 UTC 10.03 = 01:30 МСК 11.03: даты UTC и МСК расходятся (окно 21:00-24:00 UTC).
+        now = datetime(2026, 3, 10, 22, 30, tzinfo=timezone.utc)
+        msk, utc = st.msk_today(now), now.date()
+        self.assertEqual((msk.isoformat(), utc.isoformat()), ("2026-03-11", "2026-03-10"))
+        self.assertEqual(mismatches(st.tgt02_plan(msk), msk), [])             # план по МСК совпадает с правилом фида
+        bad = mismatches(st.tgt02_plan(utc), msk)                             # негативный контроль: расчёт по UTC
+        self.assertIn("end_date=сегодня МСК", bad)                            # end_date=сегодня(UTC)=вчера МСК: фид даёт no-bid
+        self.assertIn("start_date=end_date=сегодня МСК", bad)
+        # Вне окна расхождения оба расчёта совпадают.
+        noon = datetime(2026, 3, 10, 9, 0, tzinfo=timezone.utc)
+        self.assertEqual(st.msk_today(noon), noon.date())
+
     def test_audit_parser_reads_ids(self):
         audit = Path(__file__).resolve().parents[2] / "docs" / "audit" / "pre_ssp_test_audit.md"
         if not audit.is_file():
