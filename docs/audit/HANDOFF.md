@@ -62,5 +62,7 @@ CI на последнем PR (#21): все job зелёные, кроме `secu
 Обновлено 2026-12-18. Репозиторий подключён к чату v0, ветка `test/automation-harness`, tip на старте `093157e`.
 
 - Задача 1 (TGT-02 на дату МСК): сделана в ветке `fix/tgt02-msk-dates`, selftest 33 OK; PR #31 (head ef69af0): все job зелёные, включая stand (run 50267071929), Vercel красный игнорируется. Ждёт слияния владельцем.
+- Задача 2, часть 1 (PR #32, ветка `test/e2e-playwright-acc`): Playwright в `ops/testing/e2e`, frontend в `compose.ci-stand.yml` (порт 13000), в stand.yml шаги E2E (CRE-04, MAC-06, MAC-11, MAC-12) и CRE-03 (пересоздание контейнера backend). Сверка с планом сделана 2026-12-18: таблица и «проверено частично» в `pre_ssp_test_audit.md`; тесты усилены (MAC-12 по 30 макросам, скриншот CRE-04, CRE-03 через force-recreate), stand на c28e0a2 зелёный (run 50295279131). Vercel красный игнорируется (так же было на 5cda9ed). PR переводится из draft в ready, не сливается.
+- Задача 2, часть 2 (не начата, отдельный PR): ACC-07, ACC-09, UI-путь паузы партнёра. Присмотрено: CSV-экспорты есть в audit/log.csv и scoring/report.csv, публичный отчёт `/share/[token]` (backend routers/share.py). Нужен вход через UI формы логина (cookie Secure на http - проверить).
 - Дальше по порядку: Задача 2 (Playwright), 3 (Caddy в Actions), 4 (mon11_14, mon12_13), 5 (I, J, M, P), 6 (k6), 7 (финальная сверка).
-- Сводка статусов не менялась: 110 🟡, 0 ❌, 79 ⬜, P0 закрыто 0 из 132.
+- Сводка статусов: 115 🟡, 0 ❌, 74 ⬜, P0 закрыто 0 из 132 (CRE-03, CRE-04, MAC-06, MAC-11, MAC-12 стали 🟡 в PR #32).

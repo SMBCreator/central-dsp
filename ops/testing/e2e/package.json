@@ -1,0 +1,12 @@
+{
+  "name": "centraldsp-e2e",
+  "private": true,
+  "description": "Playwright E2E для стенда GitHub Actions (задача 2 плана аудита). Запускается только workflow stand.yml.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.55.1",
+    "@types/node": "^22"
+  }
+}
