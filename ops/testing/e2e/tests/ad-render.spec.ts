@@ -21,8 +21,9 @@ test.beforeAll(async () => {
   kktuCode = seed.kktu_code
 })
 
-test.afterAll(async () => {
-  for (const id of created) await api.call('PATCH', `/creatives/${id}`, { status: 'archived' }, [200, 404])
+// Креатив теста выводим из торгов сразу: следующий тест ждёт в ставке именно свой креатив.
+test.afterEach(async () => {
+  for (const id of created.splice(0)) await api.call('PATCH', `/creatives/${id}`, { status: 'archived' }, [200, 404])
 })
 
 type Opts = { click_url?: string; imp_tracker_url?: string | null; click_tracker_url?: string | null }
