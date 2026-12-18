@@ -153,6 +153,18 @@ jobs:
           export E2E_ADMIN_EMAIL="stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" E2E_ADMIN_PASSWORD='Stand-Seed-Pass-2026!' E2E_INTERNAL_TOKEN="$RTB_API_TOKEN"
           export E2E_JSON_OUT=/tmp/stand-reports/e2e-ui.json
           E2E_PHASE=ui npx playwright test cre05-ui-preview.spec.ts cre06-html5-sandbox.spec.ts
+      - name: "ACC-09: секреты в метриках, ошибках, диагностике и журналах (stand_secrets.py)"
+        if: always() && steps.seed.outcome == 'success'
+        run: |
+          set -a; . ops/tests/stand.env; set +a
+          CENTRALDSP_TEST_MODE=1 python ops/testing/stand_secrets.py \
+            --api-url http://127.0.0.1:18000 \
+            --bidder http://127.0.0.1:18090 --bidder http://127.0.0.1:18091 \
+            --admin-email "stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" \
+            --admin-password 'Stand-Seed-Pass-2026!' \
+            --stand-file /tmp/stand-private/stand.json \
+            --compose-logs \
+            --json-out /tmp/stand-reports/acc09-secrets.json
       - name: "Изоляция стенда (env_check.py: ENV-01..05)"
         if: always() && steps.seed.outcome == 'success'
         env:
@@ -205,7 +217,7 @@ jobs:
           {
             echo "### Stand: compose, 2 реплики bidder-go"
             echo
-            for f in env ssp10-revoke targeting events; do
+            for f in env ssp10-revoke targeting events acc09-secrets; do
               test -f /tmp/stand-reports/$f.json || continue
               python - "$f" <<'PY'
           import json, sys

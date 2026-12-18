@@ -99,11 +99,12 @@ test('CRE-06 (частично): HTML5-превью в кабинете изол
     await next(page, 'шаг 4 бюджет')
 
     console.log('CRE-06: выбор страны')
-    await page.getByRole('button', { name: /Выберите страны/ }).click()
+    await dump(page, 'перед выбором стран')
+    await page.getByRole('button', { name: /Выберите страны/ }).click({ timeout: 10_000 })
     await dump(page, 'открыт выбор стран')
-    await page.getByPlaceholder('Страна').fill('Герма')
-    await page.getByText(/Германия/).first().click()
-    await page.getByRole('button', { name: /Применить|Готово|Сохранить/ }).first().click()
+    await page.getByPlaceholder('Страна').fill('Герма', { timeout: 10_000 })
+    await page.getByText(/Германия/).first().click({ timeout: 10_000 })
+    await page.getByRole('button', { name: /Применить|Готово|Сохранить/ }).first().click({ timeout: 10_000 })
     await next(page, 'шаг 5 таргетинг')
 
     await page.getByLabel('Подтип').selectOption('html5')
