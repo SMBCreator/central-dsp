@@ -116,7 +116,7 @@ test('CRE-06 (частично): HTML5-превью в кабинете изол
     await dump(page, 'шаг креативов')
     await page.getByLabel('Подтип').selectOption('html5', { timeout: 10_000 })
     await dump(page, 'подтип html5')
-    await page.getByLabel(/HTML5-код/).fill(PROBE, { timeout: 10_000 })
+    await page.locator('textarea.font-mono').first().fill(PROBE, { timeout: 10_000 })
   } catch (e) {
     await dump(page, 'мастер кампании')
     await page.screenshot({ path: testInfo.outputPath('cre06-wizard-failure.png'), fullPage: true })
