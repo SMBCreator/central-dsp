@@ -192,8 +192,17 @@ def sta02(st):
 
 
 def sta05(st, dsn, hold=25):
-    # Резервы бюджета от STA-02 (520 ставок test=0) живут до TTL; пока они не истекли, bidder отвечает 204.
-    time.sleep(110)
+    # Резервы бюджета от STA-02 (520 ставок test=0) живут ~5 минут; пока они не истекли, bidder отвечает 204.
+    # Ждём первой успешной ставки (контроль: bidder торгует до остановки БД), её событие дренируем до базовой точки.
+    t0, ready = time.time(), False
+    while time.time() - t0 < 480 and not ready:
+        try:
+            st.bid("A", test=0)
+            ready = True
+        except Exception:  # noqa: BLE001
+            time.sleep(10)
+    if not ready:
+        return [Result("STA-05", NOT_TESTED, "до остановки БД bidder не отвечал ставкой 200 за 480 с (бюджет под резервами?)")]
     if not wait_idle(st.r):
         return [Result("STA-05", NOT_TESTED, "очередь не опустела до начала сценария")]
     b0, x0 = stats_bids(st), int(st.r.xlen(STREAM))
