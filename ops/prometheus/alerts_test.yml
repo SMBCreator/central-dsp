@@ -423,3 +423,15 @@ tests:
         exp_samples:
           - labels: '{__name__="ALERTS", alertname="NodeHighLoad", alertstate="firing", severity="warning", job="node", instance="node-exporter:9100"}'
             value: 1
+
+  # ---- RtbEventsDeadStreamGrowing (F-14): рост dead-stream ----
+  - interval: 1m
+    input_series:
+      - series: 'rtb_events_dead_total{job="backend",instance="backend:8000"}'
+        values: '0x10 3x20'
+    promql_expr_test:
+      - expr: ALERTS{alertname="RtbEventsDeadStreamGrowing",alertstate="firing"}
+        eval_time: 12m
+        exp_samples:
+          - labels: '{__name__="ALERTS", alertname="RtbEventsDeadStreamGrowing", alertstate="firing", severity="warning", job="backend", instance="backend:8000"}'
+            value: 1

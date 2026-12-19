@@ -492,6 +492,20 @@ groups:
             крутятся до MAX_DELIVERIES. Проверить rtb:events:dead.
             Runbook: rtb_alerts.md#events-consumer
 
+      # F-14: рост dead-stream = ядовитые события (ошибка данных) либо баг.
+      # Недоступность БД в dead-stream попадать больше не должна.
+      - alert: RtbEventsDeadStreamGrowing
+        expr: increase(rtb_events_dead_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "В rtb:events:dead добавлено {{ $value }} событий за 15 мин"
+          description: >-
+            Consumer признал события ядовитыми (ошибка данных после
+            MAX_DELIVERIES попыток) и убрал их из потока. Разобрать причину по
+            логам backend, после исправления вернуть события:
+            python -m ops.replay_dead_events (идемпотентно). Runbook: rtb_alerts.md#events-consumer
+
       - alert: RtbEventsConsumerErrors
         expr: increase(rtb_events_consumer_errors_total[10m]) > 20
         labels:

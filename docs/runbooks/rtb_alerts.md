@@ -588,6 +588,21 @@ consumer-ов (старый HOSTNAME) забирается XAUTOCLAIM через
 `rtb_events_lag` (ещё не доставлено группе), `rtb_events_consumed_total`,
 `rtb_events_claimed_total`, `rtb_events_consumer_errors_total`.
 
+**F-14: БД недоступна != событие плохое.** Ошибка соединения/таймаут записи
+(`is_db_unavailable`) не считается неудачной доставкой: consumer не делает XACK,
+не перечитывает pending (каждое чтение растит `times_delivered`) и ждёт БД с
+backoff 1 с -> 30 с (`RTB_EVENTS_DB_BACKOFF_MAX_S`), счётчик
+`rtb_events_db_unavailable_total`. После восстановления pending записывается
+целиком. Риски: при долгом простое растёт PEL/lag (алерты LagHigh/PendingStuck) и
+стрим может обрезаться по MAXLEN (~200k); при восстановлении consumer пишет
+backlog батчами по `RTB_EVENTS_BATCH`.
+
+**RtbEventsDeadStreamGrowing** — в `rtb:events:dead` добавлены ядовитые события
+(`rtb_events_dead_total`, `rtb_events_dead_length`). Причина — ошибка данных, не
+недоступность БД. Разобрать по логам (`poison event(s) moved`), исправить, затем:
+`cd backend && python -m ops.replay_dead_events --dry-run`, потом без флага.
+Повтор идемпотентен (stream id в `rtb_events_inbox` + проверка `bid_events`).
+
 **LagHigh / LagCritical** — consumer не успевает. При lag → 200k Redis начнёт
 обрезать стрим и события потеряются безвозвратно (win-rate в кабинете уедет
 вверх, `bids` в отчётах занижены).
