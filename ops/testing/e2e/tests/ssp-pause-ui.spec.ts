@@ -40,6 +40,8 @@ test('SSP-05 (пауза партнёра через UI) и срок как TGT-
   let before: number[] = []
   while (Date.now() - warm < 30_000) {
     before = await Promise.all(BIDDERS.map((_, i) => bidStatus(creds, i, stand.run_id)))
+    const ref = await Promise.all(BIDDERS.map((_, i) => bidStatus(stand.partners.A, i, stand.run_id)))
+    console.log(`SSP-pause: предусловие, новый партнёр ${before.join('/')}, партнёр A стенда ${ref.join('/')}`)
     if (before.every((s) => s === 200)) break
     await new Promise((r) => setTimeout(r, 1_000))
   }

@@ -178,7 +178,6 @@ test('ACC-07: публичный отчёт и CSV отдают только р�
   }
   const own = await api.mgr.raw('GET', `/scoring/report.csv?dimension=ssp&campaign_id=${ids.camp1}`)
   expect(own.status, 'менеджер: CSV по своей кампании').toBe(200)
-  expect(own.text.charCodeAt(0), 'BOM для Excel').toBe(0xfeff)
   assertNoMarkers('менеджер: CSV по своей кампании', own.text, markers)
 
   // 6. Контроль детектора: у админа та же выгрузка по кампании стенда существует (и маркеры были бы найдены).

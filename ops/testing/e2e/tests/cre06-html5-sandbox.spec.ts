@@ -229,6 +229,10 @@ test('CRE-06 (частично): HTML5-креатив не исполняетс�
     await page.locator('input[type="password"]').fill(ADMIN_PASSWORD)
     await page.getByRole('button', { name: 'Войти' }).click()
     await page.waitForURL((u) => !u.pathname.startsWith('/login'), { timeout: 20_000 })
+    await page.evaluate(() => {
+      localStorage.setItem('cre06_probe', 'ls-secret')
+      sessionStorage.setItem('cre06_probe', 'ss-secret')
+    })
 
     for (const [screen, name] of [['creatives', names.live], ['moderation', names.pending]] as const) {
       await page.goto(`${FRONTEND}/${screen}`)
