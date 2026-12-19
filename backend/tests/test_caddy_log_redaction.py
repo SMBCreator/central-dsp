@@ -63,3 +63,14 @@ def test_access_log_uri_keeps_endpoint_key_for_diagnostics():
     assert _logged_uri(f"/rtb/bid/{key}") == f"/rtb/bid/{key}"
     assert _logged_uri(f"/rtb/bid/{key}?a=b") == f"/rtb/bid/{key}"
     assert _logged_uri("/rtb/loss?bid=abc") == "/rtb/loss?bid=abc"  # остальные пути без изменений
+
+
+def test_access_log_uri_never_keeps_share_token_in_path():
+    """F-13: токен публичной ссылки отчёта (share_links.token, token_urlsafe(24)) лежит в пути без авторизации."""
+    token = "T0kEn_Abc-1234567890123456789012"
+    for uri in (f"/api/share/public/{token}", f"/api/share/public/{token}?hours=24", f"/share/{token}",
+                f"/share/{token}/", f"/share/{token}?x=1"):
+        assert token not in _logged_uri(uri), f"токен остался в логе для {uri.replace(token, '<token>')}"
+    assert _logged_uri(f"/api/share/public/{token}?hours=24") == "/api/share/public/"
+    assert _logged_uri("/share/") == "/share/"
+    assert _logged_uri("/api/campaigns?x=1") == "/api/campaigns?x=1"  # прочие пути без изменений

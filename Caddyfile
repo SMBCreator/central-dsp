@@ -92,7 +92,7 @@
 			request>headers>X-Centraldsp-Token delete
 			request>headers>X-Ssp-Token delete
 			request>headers>X-Centraldsp-Internal-Check delete
-			request>uri regexp "^(?:(/rtb/bid/[^/?]{1,22})|(/rtb/bid/)[^/?]*)(?:[/?].*)?$" "$1$2"
+			request>uri regexp "^(?:(/rtb/bid/[^/?]{1,22})|(/rtb/bid/|/api/share/public/|/share/)[^/?]*)(?:[/?].*)?$" "$1$2"
 		}
 	}
 }
