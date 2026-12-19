@@ -637,3 +637,80 @@ def test_f14_replay_from_dead_is_idempotent_and_no_double_count():
         assert set(pool.seen) == set(ids)
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# F-14 follow-up: БД флаппит (несколько коротких эпизодов недоступности подряд).
+# ---------------------------------------------------------------------------
+
+async def _flap_until_dead_or(r, down, episodes):
+    """Эпизод = итерация цикла run_forever: чтение pending (times_delivered +1) -> запись упала
+    по недоступности БД -> ожидание БД. Возвращает номер эпизода, на котором событие ушло
+    в dead-stream, либо None."""
+    from_id = ">"
+    for ep in range(1, episodes + 1):
+        try:
+            await ec.process_once(r, down, from_id=from_id)
+        except ec.DBUnavailable:
+            pass
+        from_id = "0"
+        if await r.xlen(ec.DEAD_STREAM):
+            return ep
+    return None
+
+
+def test_f14_flapping_known_limit_dead_after_max_deliveries_episodes():
+    """ИЗВЕСТНОЕ ОГРАНИЧЕНИЕ (docs/audit, F-14): каждое чтение pending через XREADGROUP
+    увеличивает times_delivered, а эпизод недоступности БД = одно чтение. Одно и то же
+    событие, переживающее MAX_DELIVERIES (по умолчанию 5) эпизодов подряд, уходит в
+    dead-stream, хотя оно не ядовитое. Тест фиксирует текущее число эпизодов; когда
+    ограничение будет снято, он должен упасть и быть заменён тестом ниже без xfail."""
+    async def run():
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        await r.xadd(ec.STREAM, _bid_fields(bid_id="flap"))
+        episode = await _flap_until_dead_or(r, _DownPool(), ec.MAX_DELIVERIES + 3)
+        assert episode == ec.MAX_DELIVERIES
+        # Данные не потеряны: событие в dead-stream и восстанавливается replay_dead_events.
+        assert await r.xlen(ec.DEAD_STREAM) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.xfail(strict=True, reason="F-14 flapping: эпизоды недоступности БД растят times_delivered")
+def test_f14_flapping_db_does_not_quarantine_a_healthy_event():
+    async def run():
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        await r.xadd(ec.STREAM, _bid_fields(bid_id="flap"))
+        assert await _flap_until_dead_or(r, _DownPool(), ec.MAX_DELIVERIES + 3) is None
+        pool = FakePool()
+        n, _ = await ec.process_once(r, pool, from_id="0")
+        assert n == 1 and await r.xlen(ec.DEAD_STREAM) == 0
+
+    asyncio.run(run())
+
+
+def test_f14_query_canceled_is_classified_as_db_down_and_quarantines_whole_batch():
+    """ИЗВЕСТНОЕ ОГРАНИЧЕНИЕ: QueryCanceledError (statement_timeout) считается недоступностью БД.
+    SELECT 1 при этом проходит, поэтому ожидания БД нет: батч перечитывается и после
+    MAX_DELIVERIES эпизодов ВЕСЬ батч (в том числе здоровые события рядом с медленным)
+    уходит в dead-stream. Бесконечного ожидания нет, но и различения «медленный запрос» /
+    «БД лежит» тоже."""
+    import asyncpg
+
+    class CancelPool(FakePool):
+        def acquire(self):
+            raise asyncpg.QueryCanceledError("canceling statement due to statement timeout")
+
+    async def run():
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        for i in range(3):
+            await r.xadd(ec.STREAM, _bid_fields(bid_id=f"q{i}"))
+        assert ec.is_db_unavailable(asyncpg.QueryCanceledError("x"))
+        episode = await _flap_until_dead_or(r, CancelPool(), ec.MAX_DELIVERIES + 3)
+        assert episode == ec.MAX_DELIVERIES
+        assert await r.xlen(ec.DEAD_STREAM) == 3
+
+    asyncio.run(run())
