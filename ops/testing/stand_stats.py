@@ -203,17 +203,16 @@ def nobid_counts(bidders):
 
 
 def sta05(st, dsn, hold=25):
-    # Резервы бюджета от STA-02 (520 ставок test=0) живут ~5 минут; пока они не истекли, bidder отвечает 204.
-    # Ждём первой успешной ставки (контроль: bidder торгует до остановки БД), её событие дренируем до базовой точки.
+    # Контроль: до остановки БД bidder торгует (ставка 200); её событие дренируется до базовой точки.
     t0, ready = time.time(), False
-    while time.time() - t0 < 480 and not ready:
+    while time.time() - t0 < 60 and not ready:
         try:
             st.bid("A", test=0)
             ready = True
         except Exception:  # noqa: BLE001
             time.sleep(10)
     if not ready:
-        return [Result("STA-05", NOT_TESTED, "до остановки БД bidder не отвечал ставкой 200 за 480 с (бюджет под резервами?)")]
+        return [Result("STA-05", NOT_TESTED, f"до остановки БД bidder не отвечал ставкой 200 за 60 с; no-bid по метрикам: {nobid_counts(st.a.bidder)}")]
     if not wait_idle(st.r):
         return [Result("STA-05", NOT_TESTED, "очередь не опустела до начала сценария")]
     b0, x0 = stats_bids(st), int(st.r.xlen(STREAM))
@@ -327,8 +326,8 @@ def main(argv=None):
     st = Stand(a, json.loads(Path(a.stand_file).read_text()))
     results = []
     try:
-        for name, fn in (("sta08", lambda: sta08(st, a)), ("sta02", lambda: sta02(st)),
-                         ("sta05", lambda: sta05(st, a.dsn))):
+        for name, fn in (("sta08", lambda: sta08(st, a)), ("sta05", lambda: sta05(st, a.dsn)),
+                         ("sta02", lambda: sta02(st))):
             if not want(name):
                 continue
             try:
