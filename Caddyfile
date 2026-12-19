@@ -81,6 +81,10 @@
 
 	# SSP-09: Caddy скрывает только Cookie/Authorization; открытый токен SSP
 	# и внутренний секрет удаляем из access-лога явно (ключи канонизированы Go).
+	# request>uri: токен, ошибочно положенный SSP в query или в путь /rtb/bid/..., иначе
+	# попадает в лог (F-12). На фильтруемое поле действует ОДНО правило, поэтому одно regexp:
+	# в /rtb/bid/ остаётся только endpoint key (token_urlsafe(16) = 22 символа); хвост пути и
+	# query отбрасываются, сегмент длиннее 22 символов (токен партнёра = 32) не пишется вовсе.
 	log {
 		output stdout
 		format filter {
@@ -88,6 +92,7 @@
 			request>headers>X-Centraldsp-Token delete
 			request>headers>X-Ssp-Token delete
 			request>headers>X-Centraldsp-Internal-Check delete
+			request>uri regexp "^(?:(/rtb/bid/[^/?]{1,22})|(/rtb/bid/)[^/?]*)(?:[/?].*)?$" "$1$2"
 		}
 	}
 }
