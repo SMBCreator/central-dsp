@@ -469,6 +469,50 @@ class SelfTest(unittest.TestCase):
         noon = datetime(2026, 3, 10, 9, 0, tzinfo=timezone.utc)
         self.assertEqual(st.msk_today(noon), noon.date())
 
+    def test_caddy_controls_differ_from_production_and_detector_finds_tokens(self):
+        import stand_caddy
+        prod = (Path(__file__).resolve().parents[2] / "Caddyfile").read_text()
+        nostrip, nolog = stand_caddy.make_controls(prod)
+        act = lambda t: "\n".join(ln for ln in t.splitlines() if not ln.lstrip().startswith("#"))  # noqa: E731
+        self.assertNotIn("request_header -X-CentralDSP", act(nostrip))
+        self.assertIn("request_header -X-CentralDSP-Internal-Check", act(prod))
+        self.assertIn("format filter", act(nostrip))
+        self.assertNotIn("format filter", act(nolog))
+        self.assertIn("format json", act(nolog))
+        self.assertIn("request_header -X-CentralDSP-Internal-Check", act(nolog))
+        # Если боевой файл потерял правило, контроль не должен молча совпасть с ним.
+        with self.assertRaises(ValueError):
+            stand_caddy.make_controls(prod.replace("request_header -X-CentralDSP-Skip-Token", "# x"))
+        with self.assertRaises(ValueError):
+            stand_caddy.make_controls(prod.replace("format filter", "format console"))
+        secrets_ = {"partner-token": "tok-abcdef0123456789", "rtb-api-token": "rtb-secret-0123456789"}
+        clean = json.dumps({"logger": "http.log.access.log0", "request": {"uri": "/rtb/bid/k", "headers": {
+            "X-Stand-Vector": ["header"], "X-Centraldsp-Token": ["REDACTED"]}}})
+        leaky = json.dumps({"logger": "http.log.access.log0", "request": {"uri": "/rtb/bid/k?token=tok-abcdef0123456789",
+                                                                          "headers": {"X-Stand-Vector": ["query"]}}})
+        self.assertEqual(stand_caddy.leak_counts(clean, secrets_), {})
+        found = stand_caddy.leak_counts(clean + "\n" + leaky + "\n", secrets_)
+        self.assertEqual(found, {"query": {"partner-token": 1}})
+        self.assertNotIn("tok-abcdef0123456789", json.dumps(found))
+        self.assertEqual(stand_caddy.leak_counts("not json rtb-secret-0123456789", secrets_), {"?": {"rtb-api-token": 1}})
+
+    def test_stand_caddy_guard(self):
+        import stand_caddy
+        a = stand_caddy.argparse.Namespace(proxy="http://127.0.0.1:18080", ctl_nostrip="http://127.0.0.1:18081",
+                                           ctl_nolog="http://example.com:18082")
+        old = dict(os.environ)
+        try:
+            os.environ["CENTRALDSP_TEST_MODE"] = "1"
+            os.environ["COMPOSE_PROJECT_NAME"] = "centraldsp-ci-stand-1"
+            self.assertIn("loopback", stand_caddy.guard(a))
+            a.ctl_nolog = "http://127.0.0.1:18082"
+            self.assertIsNone(stand_caddy.guard(a))
+            os.environ["COMPOSE_PROJECT_NAME"] = "centraldsp"
+            self.assertIn("COMPOSE_PROJECT_NAME", stand_caddy.guard(a))
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
     def test_audit_parser_reads_ids(self):
         audit = Path(__file__).resolve().parents[2] / "docs" / "audit" / "pre_ssp_test_audit.md"
         if not audit.is_file():
