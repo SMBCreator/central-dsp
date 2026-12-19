@@ -19,6 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import events_consumer as ec  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _reset_db_episodes():
+    getattr(ec, "_db_episodes", {}).clear()   # до F-17 атрибута нет
+    yield
+    getattr(ec, "_db_episodes", {}).clear()
+
+
 class _Tx:
     async def __aenter__(self):
         return self
@@ -643,11 +650,11 @@ def test_f14_replay_from_dead_is_idempotent_and_no_double_count():
 # F-14 follow-up: БД флаппит (несколько коротких эпизодов недоступности подряд).
 # ---------------------------------------------------------------------------
 
-async def _flap_until_dead_or(r, down, episodes):
+async def _flap_until_dead_or(r, down, episodes, start=">"):
     """Эпизод = итерация цикла run_forever: чтение pending (times_delivered +1) -> запись упала
     по недоступности БД -> ожидание БД. Возвращает номер эпизода, на котором событие ушло
     в dead-stream, либо None."""
-    from_id = ">"
+    from_id = start
     for ep in range(1, episodes + 1):
         try:
             await ec.process_once(r, down, from_id=from_id)
@@ -659,25 +666,6 @@ async def _flap_until_dead_or(r, down, episodes):
     return None
 
 
-def test_f14_flapping_known_limit_dead_after_max_deliveries_episodes():
-    """ИЗВЕСТНОЕ ОГРАНИЧЕНИЕ (docs/audit, F-14): каждое чтение pending через XREADGROUP
-    увеличивает times_delivered, а эпизод недоступности БД = одно чтение. Одно и то же
-    событие, переживающее MAX_DELIVERIES (по умолчанию 5) эпизодов подряд, уходит в
-    dead-stream, хотя оно не ядовитое. Тест фиксирует текущее число эпизодов; когда
-    ограничение будет снято, он должен упасть и быть заменён тестом ниже без xfail."""
-    async def run():
-        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
-        await r.xadd(ec.STREAM, _bid_fields(bid_id="flap"))
-        episode = await _flap_until_dead_or(r, _DownPool(), ec.MAX_DELIVERIES + 3)
-        assert episode == ec.MAX_DELIVERIES
-        # Данные не потеряны: событие в dead-stream и восстанавливается replay_dead_events.
-        assert await r.xlen(ec.DEAD_STREAM) == 1
-
-    asyncio.run(run())
-
-
-@pytest.mark.xfail(strict=True, reason="F-14 flapping: эпизоды недоступности БД растят times_delivered")
 def test_f14_flapping_db_does_not_quarantine_a_healthy_event():
     async def run():
         r = fakeredis.aioredis.FakeRedis(decode_responses=True)
@@ -691,12 +679,55 @@ def test_f14_flapping_db_does_not_quarantine_a_healthy_event():
     asyncio.run(run())
 
 
-def test_f14_query_canceled_is_classified_as_db_down_and_quarantines_whole_batch():
-    """ИЗВЕСТНОЕ ОГРАНИЧЕНИЕ: QueryCanceledError (statement_timeout) считается недоступностью БД.
-    SELECT 1 при этом проходит, поэтому ожидания БД нет: батч перечитывается и после
-    MAX_DELIVERIES эпизодов ВЕСЬ батч (в том числе здоровые события рядом с медленным)
-    уходит в dead-stream. Бесконечного ожидания нет, но и различения «медленный запрос» /
-    «БД лежит» тоже."""
+def test_f17_flapping_poison_not_caused_by_db_still_dead_after_max_deliveries():
+    """Контроль F-17: событие, которое падает НЕ из-за БД, уходит в dead после MAX_DELIVERIES,
+    даже если до этого было несколько эпизодов недоступности БД (вычитаются только они)."""
+    import asyncpg
+
+    class DataErrPool(FakePool):
+        def acquire(self):
+            raise asyncpg.DataError("invalid input syntax")
+
+    async def run():
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        pid = await r.xadd(ec.STREAM, _bid_fields(bid_id="poison"))
+        assert await _flap_until_dead_or(r, _DownPool(), 3) is None      # 3 эпизода БД
+        attempts = 0
+        for _ in range(ec.MAX_DELIVERIES + 2):
+            if await r.xlen(ec.DEAD_STREAM):
+                break
+            try:
+                await ec.process_once(r, DataErrPool(), from_id="0")
+            except asyncpg.DataError:
+                pass
+            attempts += 1
+        dead = await r.xrange(ec.DEAD_STREAM)
+        assert len(dead) == 1 and dead[0][1]["_src_id"] == pid
+        assert attempts <= ec.MAX_DELIVERIES            # лишних попыток из-за эпизодов БД нет
+        assert pid not in getattr(ec, "_db_episodes", {})            # счётчик очищен после карантина
+
+    asyncio.run(run())
+
+
+def test_f17_episode_counter_resets_with_process_restart():
+    """Счётчик эпизодов в памяти: рестарт процесса обнуляет его (описано в PR)."""
+    async def run():
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        pid = await r.xadd(ec.STREAM, _bid_fields(bid_id="restart"))
+        assert await _flap_until_dead_or(r, _DownPool(), ec.MAX_DELIVERIES - 1) is None
+        assert ec._db_episodes.get(pid) == ec.MAX_DELIVERIES - 1
+        ec._db_episodes.clear()                          # «рестарт»
+        # times_delivered в Redis сохранился, эпизоды забыты: ещё один эпизод - и событие в dead.
+        assert await _flap_until_dead_or(r, _DownPool(), 1, start="0") == 1
+        assert await r.xlen(ec.DEAD_STREAM) == 1
+
+    asyncio.run(run())
+
+
+def test_f18_query_canceled_is_an_ordinary_failure_not_db_down():
+    """QueryCanceledError (statement_timeout) не считается недоступностью БД."""
     import asyncpg
 
     class CancelPool(FakePool):
@@ -706,11 +737,57 @@ def test_f14_query_canceled_is_classified_as_db_down_and_quarantines_whole_batch
     async def run():
         r = fakeredis.aioredis.FakeRedis(decode_responses=True)
         await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
-        for i in range(3):
-            await r.xadd(ec.STREAM, _bid_fields(bid_id=f"q{i}"))
-        assert ec.is_db_unavailable(asyncpg.QueryCanceledError("x"))
-        episode = await _flap_until_dead_or(r, CancelPool(), ec.MAX_DELIVERIES + 3)
-        assert episode == ec.MAX_DELIVERIES
-        assert await r.xlen(ec.DEAD_STREAM) == 3
+        await r.xadd(ec.STREAM, _bid_fields(bid_id="slow"))
+        assert not ec.is_db_unavailable(asyncpg.QueryCanceledError("x"))
+        with pytest.raises(asyncpg.QueryCanceledError):                 # не DBUnavailable
+            await ec.process_once(r, CancelPool(), from_id=">")
+
+    asyncio.run(run())
+
+
+def test_f18_slow_event_goes_dead_after_max_deliveries_healthy_neighbours_are_written(monkeypatch):
+    """Медленное событие (statement_timeout) уходит в dead ровно после MAX_DELIVERIES доставок;
+    здоровые события, лежащие после него (другие батчи), не теряются и пишутся."""
+    import asyncpg
+
+    class SlowPool(FakePool):
+        def acquire(self):
+            if any(sid in self.slow_ids for sid in self.current):
+                raise asyncpg.QueryCanceledError("canceling statement due to statement timeout")
+            return super().acquire()
+
+    async def run():
+        monkeypatch.setattr(ec, "BATCH", 1)
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        slow = await r.xadd(ec.STREAM, _bid_fields(bid_id="slow"))
+        good_ids = [await r.xadd(ec.STREAM, _bid_fields(bid_id=f"ok{i}")) for i in range(3)]
+        pool = SlowPool()
+        pool.slow_ids = {slow}
+        orig = ec.persist_batch
+
+        async def spy(p, items, last_id=None):
+            p.current = [sid for sid, _ in items]
+            return await orig(p, items, last_id=last_id)
+
+        monkeypatch.setattr(ec, "persist_batch", spy)
+        deliveries = 0
+        from_id = ">"
+        for _ in range(ec.MAX_DELIVERIES + 10):
+            try:
+                n, _last = await ec.process_once(r, pool, from_id=from_id)
+            except asyncpg.QueryCanceledError:
+                deliveries += 1
+                from_id = "0"
+                continue
+            if from_id == "0" and n == 0:
+                from_id = ">"        # как run_forever: pending дочитан
+            if len(pool.inserted_rows()) == 3:
+                break
+        dead = await r.xrange(ec.DEAD_STREAM)
+        assert [d[1]["_src_id"] for d in dead] == [slow]
+        assert deliveries == ec.MAX_DELIVERIES - 1       # последняя доставка ушла в карантин до записи
+        assert sorted(row[1] for row in pool.inserted_rows()) == ["ok0", "ok1", "ok2"]
+        assert good_ids
 
     asyncio.run(run())
