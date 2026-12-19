@@ -50,6 +50,15 @@ export class Api {
     return text ? JSON.parse(text) : null
   }
 
+  /** Ответ как есть (статус и тело текстом): для CSV и проверок отказа без исключения. */
+  async raw(method: string, path: string, body?: unknown) {
+    const headers: Record<string, string> = { Origin: this.base }
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    if (this.cookie) headers.Cookie = this.cookie
+    const r = await fetch(this.base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual' })
+    return { status: r.status, text: await r.text(), contentType: r.headers.get('content-type') || '' }
+  }
+
   async login(email = ADMIN_EMAIL, password = ADMIN_PASSWORD) {
     await this.call('POST', '/auth/login', { email, password })
     return this
@@ -120,6 +129,33 @@ export async function reloadFeeds() {
       headers: { 'X-CentralDSP-Internal-Check': INTERNAL_TOKEN },
     })
     if (r.status !== 200) throw new Error(`feed reload ${b}: HTTP ${r.status}`)
+  }
+}
+
+export type PartnerCreds = { endpoint_key: string; token: string }
+
+/** Статус ответа bidder на ставку партнёра (200 - ставка, 204/401/403 - отказ), без исключений. */
+export async function bidStatus(p: PartnerCreds, bidderIdx = 0, runId = 'x') {
+  const r = await fetch(`${BIDDERS[bidderIdx % BIDDERS.length]}/rtb/bid/${p.endpoint_key}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CentralDSP-Token': p.token },
+    body: JSON.stringify(bidRequest(runId)),
+  })
+  await r.text()
+  return r.status
+}
+
+export function bidRequest(runId: string) {
+  return {
+    id: `e2e-${runId}-${Math.random().toString(16).slice(2, 14)}`,
+    test: 1,
+    imp: [{ id: '1', banner: { w: 300, h: 250, format: [{ w: 300, h: 250 }] }, bidfloor: 0.1, bidfloorcur: 'RUB' }],
+    site: { id: 'e2e-site', domain: 'example.ru', page: 'https://example.ru/news' },
+    device: { ua: 'Mozilla/5.0 (cdsp-e2e)', ip: '203.0.113.10', os: 'Android', devicetype: 1, ifa: crypto.randomUUID(), geo: { country: 'RUS' } },
+    user: { id: crypto.randomUUID() },
+    at: 1,
+    tmax: 500,
+    cur: ['RUB'],
   }
 }
 
