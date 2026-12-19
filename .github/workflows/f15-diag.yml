@@ -61,6 +61,9 @@ jobs:
           CENTRALDSP_TEST_MODE=1 python ops/testing/seed_stand.py \
             --api-url http://127.0.0.1:18000 --allow-host 127.0.0.1 \
             --run-id "$STAND_RUN_ID" --out /tmp/stand-private/stand.json
+      - name: "Ожидание фида bidder после засева партнёра (F-19: 404 unknown_endpoint до рефреша, правило runbook: >= 60 с)"
+        if: matrix.suite == 'full' && steps.seed.outcome == 'success'
+        run: sleep 60
       - name: "Предварительно: полный набор STA-08 + STA-05 + STA-02 в этом же стенде (только вариант after-sta-suite)"
         # Проверка гипотезы «F-15 - порядок шагов Stand»: тот же стенд проходит остановку postgres (STA-05),
         # поток test=0 (STA-08/STA-02) и рестарт consumer, и только потом SIGKILL backend под потоком.
