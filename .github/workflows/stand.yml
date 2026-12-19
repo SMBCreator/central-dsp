@@ -109,7 +109,7 @@ jobs:
             --backend http://127.0.0.1:18000 \
             --proxy http://127.0.0.1:18080 --proxy-host ci-stand.local \
             --run-id "${STAND_RUN_ID}e" \
-            --only evt01 --only evt02 --only evt03 --only evt04_mon03 --only mon01_02 --only mon04 --only mon07_09 --only mon17 \
+            --only evt01 --only evt02 --only evt03 --only evt04_mon03 --only mon01_02 --only mon04 --only mon07_09 --only mon17 --only mon11_14 --only mon12_13 \
             --json-out /tmp/stand-reports/events.json
       - name: "Caddy: SSP-07 (срез внутреннего заголовка), SSP-09 (токены не в access-логе), контроли (stand_caddy.py)"
         if: always() && steps.seed.outcome == 'success'
