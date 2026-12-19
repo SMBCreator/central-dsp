@@ -441,3 +441,14 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
+
+  # Сводка плана тестирования не правится руками: скрипт сверяет её с таблицами разделов (код 1 при расхождении).
+  audit-summary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: docs/audit/pre_ssp_test_audit.md, сводка совпадает с таблицами (audit_summary.py --check)
+        run: python3 ops/testing/audit_summary.py --check
