@@ -46,7 +46,8 @@ jobs:
           mkdir -p /tmp/stand-reports /tmp/stand-private
           chmod 700 /tmp/stand-private
       - name: "Install scripts dependencies (hash-locked, как в job backend)"
-        run: pip install --require-hashes --no-deps --only-binary=:all: -r backend/requirements.lock
+        run: |
+          pip install --require-hashes --no-deps --only-binary=:all: -r backend/requirements.lock
       - name: "Build and start stack (--scale bidder-go=2)"
         id: up
         run: |
