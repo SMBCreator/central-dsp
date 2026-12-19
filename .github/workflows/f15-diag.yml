@@ -1,0 +1,106 @@
+name: F-15 diag (bidder 204 после SIGKILL backend)
+
+# ДИАГНОСТИКА, не проверка: draft PR «не для слияния как есть». Находит причину F-15, не маскирует порядком тестов.
+# Срабатывает на PR только по своим путям и вручную. Те же охранные условия, что у Stand: compose на loopback,
+# фиктивные значения ops/tests/stand.env, без внешних хостов. Артефакт: f15-timeline-*.json (таймлайн раз в 10 с).
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/f15-diag.yml"
+      - "ops/testing/f15_diag.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f15-diag-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: continuous-kill, stream: continuous, prelude: none }
+          - { name: until-kill-kill, stream: until-kill, prelude: none }
+          - { name: continuous-restart-then-kill, stream: continuous, prelude: restart }
+    env:
+      COMPOSE_PROJECT_NAME: centraldsp-ci-stand-${{ github.run_id }}-${{ strategy.job-index }}
+      COMPOSE_FILE: compose.yml:ops/tests/compose.ci-stand.yml
+      COMPOSE_ENV_FILES: ops/tests/stand.env
+      STAND_RUN_ID: ci${{ github.run_id }}f${{ strategy.job-index }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: "Guard (изолированный проект, не production)"
+        run: |
+          case "$COMPOSE_PROJECT_NAME" in centraldsp-ci-stand-*) ;; *) echo "::error::project name must start with centraldsp-ci-stand-"; exit 1 ;; esac
+          test ! -e .env || { echo "::error::.env must not exist on the stand"; exit 1; }
+          mkdir -p /tmp/stand-reports /tmp/stand-private
+          chmod 700 /tmp/stand-private
+      - name: "Install scripts dependencies (hash-locked, как в job backend)"
+        run: pip install --require-hashes --no-deps --only-binary=:all: -r backend/requirements.lock
+      - name: "Build and start stack (--scale bidder-go=2)"
+        id: up
+        run: |
+          docker compose up -d --build --wait --wait-timeout 300 --scale bidder-go=2 postgres redis backend scheduler bidder-go
+          docker compose ps
+      - name: "Засев стенда (seed_stand.py)"
+        id: seed
+        if: steps.up.outcome == 'success'
+        run: |
+          CENTRALDSP_TEST_MODE=1 python ops/testing/seed_stand.py \
+            --api-url http://127.0.0.1:18000 --allow-host 127.0.0.1 \
+            --run-id "$STAND_RUN_ID" --out /tmp/stand-private/stand.json
+      - name: "F-15: SIGKILL backend под потоком, 10 минут наблюдения (f15_diag.py)"
+        if: steps.seed.outcome == 'success'
+        run: |
+          set -a; . ops/tests/stand.env; set +a
+          CENTRALDSP_TEST_MODE=1 CDSP_STAND_TEST0=1 python ops/testing/f15_diag.py \
+            --stand-file /tmp/stand-private/stand.json \
+            --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
+            --redis redis://127.0.0.1:16379/0 \
+            --bidder http://127.0.0.1:18090 --bidder http://127.0.0.1:18091 \
+            --backend http://127.0.0.1:18000 \
+            --run-id "${STAND_RUN_ID}" --stream "${{ matrix.stream }}" --prelude "${{ matrix.prelude }}" \
+            --json-out "/tmp/stand-reports/f15-timeline-${{ matrix.name }}.json" 2>&1 | tee /tmp/stand-reports/f15-${{ matrix.name }}.log
+      - name: "Сводка"
+        if: always()
+        run: |
+          f=/tmp/stand-reports/f15-timeline-${{ matrix.name }}.json
+          test -f "$f" || exit 0
+          python - "$f" "${{ matrix.name }}" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          s = d["summary"]
+          print(f"### F-15: {sys.argv[2]}")
+          print(f"- метки (с): `{d['meta']['marks_s']}`")
+          print(f"- первый ответ 200 после старта backend, по репликам (с): `{s['first_200_after_backend_up_s']}`")
+          print(f"- причины no-bid после старта backend: `{s['no_bid_reasons_after_up']}`")
+          print(f"- stale-замеров: {s['feed_stale_samples']}, мин. кампаний в снапшоте: {s['min_feed_campaigns']}, макс. возраст фида: {s['max_feed_age_s']}")
+          print(f"- коды /rtb-feed/campaigns после старта: `{s['backend_feed_codes_after_up']}`")
+          for h in s["hints"]:
+              print(f"- подсказка: {h}")
+          PY
+      - name: "Диагностика стека"
+        if: always() && steps.up.outcome != 'skipped'
+        run: |
+          docker compose ps -a > /tmp/stand-reports/compose-ps.txt 2>&1 || true
+          docker compose logs --no-color backend bidder-go > /tmp/stand-reports/compose.log 2>&1 || true
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: f15-${{ matrix.name }}
+          path: /tmp/stand-reports/
+          if-no-files-found: ignore
+      - name: Remove stack
+        if: always()
+        run: docker compose down -v --remove-orphans || true
