@@ -207,6 +207,18 @@ jobs:
             --meta-json /tmp/stand-reports/meta.json --repo-root . \
             --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
             --run-id "$STAND_RUN_ID" --json-out /tmp/stand-reports/env.json
+      - name: "Раздел I: STA-02 (рестарт consumer), STA-05 (остановка БД), STA-08 (закупка/доход/клиент) (stand_stats.py)"
+        if: always() && steps.seed.outcome == 'success'
+        run: |
+          set -a; . ops/tests/stand.env; set +a
+          CENTRALDSP_TEST_MODE=1 CDSP_STAND_TEST0=1 python ops/testing/stand_stats.py \
+            --stand-file /tmp/stand-private/stand.json \
+            --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
+            --redis redis://127.0.0.1:16379/0 \
+            --bidder http://127.0.0.1:18090 --bidder http://127.0.0.1:18091 \
+            --backend http://127.0.0.1:18000 \
+            --admin-email "stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" --admin-password 'Stand-Seed-Pass-2026!' \
+            --run-id "${STAND_RUN_ID}s" --json-out /tmp/stand-reports/stats.json
       - name: "Диагностика стека"
         if: always() && steps.up.outcome != 'skipped'
         run: |
@@ -232,7 +244,7 @@ jobs:
           {
             echo "### Stand: compose, 2 реплики bidder-go"
             echo
-            for f in env ssp10-revoke targeting events acc09-secrets caddy; do
+            for f in env ssp10-revoke targeting events stats acc09-secrets caddy; do
               test -f /tmp/stand-reports/$f.json || continue
               python - "$f" <<'PY'
           import json, sys

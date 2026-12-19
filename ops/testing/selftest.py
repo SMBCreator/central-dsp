@@ -550,6 +550,36 @@ class SelfTest(unittest.TestCase):
             os.environ.clear()
             os.environ.update(old)
 
+    def test_sta_judges_pass_good_and_fail_each_violation(self):
+        from decimal import Decimal as D
+        from sta_judges import judge_outage, judge_restart, judge_three_way
+        ids = [f"b{i}" for i in range(30)]
+        rows = {b: 1 for b in ids}
+        good = dict(sent_ids=ids, rows_by_id=rows, stats_bids_delta=30, backlog_seen=12)
+        self.assertEqual(judge_restart(**good)[0], True)
+        self.assertFalse(judge_restart(**{**good, "rows_by_id": {k: v for k, v in rows.items() if k != "b3"}})[0])   # потеря
+        self.assertFalse(judge_restart(**{**good, "rows_by_id": {**rows, "b4": 2}})[0])                            # дубль
+        self.assertFalse(judge_restart(**{**good, "rows_by_id": {**rows, "zz": 1}})[0])                            # лишняя строка
+        self.assertFalse(judge_restart(**{**good, "stats_bids_delta": 31})[0])                                     # счётчик задвоен
+        self.assertFalse(judge_restart(**{**good, "stats_bids_delta": 29})[0])                                     # счётчик недобран
+        self.assertFalse(judge_restart(**{**good, "sent_ids": ids + ["b0"]})[0])                                   # повтор id в отправленных
+        self.assertIsNone(judge_restart(**{**good, "backlog_seen": 0})[0])                                         # перезапуск не под нагрузкой
+        self.assertIsNone(judge_restart(**{**good, "sent_ids": ids[:5]})[0])
+        out = dict(sent_ids=ids, rows_by_id=rows, stats_bids_delta=30, db_was_down=True, xlen_growth=30)
+        self.assertEqual(judge_outage(**out)[0], True)
+        self.assertIsNone(judge_outage(**{**out, "db_was_down": False})[0])                                        # контроль простоя
+        self.assertFalse(judge_outage(**{**out, "xlen_growth": 10})[0])                                            # backlog не сохранён
+        self.assertFalse(judge_outage(**{**out, "rows_by_id": {k: v for k, v in rows.items() if k != "b9"}})[0])
+        self.assertFalse(judge_outage(**{**out, "rows_by_id": {**rows, "b9": 2}})[0])
+        m = dict(purchase_sim=D("0.45"), ledger=D("0.45"), net_stats=D("0.45"), admin_api=D("0.45"),
+                 client_api=D("0.585"), mult=D("1.3"))
+        self.assertTrue(judge_three_way(**m)[0])
+        for bad in ({"ledger": D("0.44")}, {"net_stats": D("0.46")}, {"admin_api": D("0.585")},
+                    {"client_api": D("0.45")},                    # наценка не применена: клиент видит закупку
+                    {"client_api": D("0.6")},                     # наценка больше
+                    {"client_api": D("0.45") * D("1.3") * D("1.3")}):  # наценка применена дважды
+            self.assertFalse(judge_three_way(**{**m, **bad})[0], bad)
+
     def test_audit_parser_reads_ids(self):
         audit = Path(__file__).resolve().parents[2] / "docs" / "audit" / "pre_ssp_test_audit.md"
         if not audit.is_file():
