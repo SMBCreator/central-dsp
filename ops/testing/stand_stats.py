@@ -191,6 +191,17 @@ def sta02(st):
                    f"не проверялся)", detail)]
 
 
+def nobid_counts(bidders):
+    import re
+    import urllib.request
+    out = {}
+    for i, b in enumerate(bidders):
+        text = urllib.request.urlopen(b.rstrip("/") + "/metrics", timeout=5).read().decode()
+        for m in re.finditer(r'^bidder_no_bid_total\{reason="([^"]+)"\} (\d+)', text, re.M):
+            out[f"{i}:{m.group(1)}"] = int(m.group(2))
+    return out
+
+
 def sta05(st, dsn, hold=25):
     # Резервы бюджета от STA-02 (520 ставок test=0) живут ~5 минут; пока они не истекли, bidder отвечает 204.
     # Ждём первой успешной ставки (контроль: bidder торгует до остановки БД), её событие дренируем до базовой точки.
@@ -215,14 +226,17 @@ def sta05(st, dsn, hold=25):
         asyncio.run(probe())
     except Exception:  # noqa: BLE001
         down = True
+    nb0 = nobid_counts(st.a.bidder)
     sender = Sender(st, total=60)
     sender.start()
     sender.join()
+    nobid = {k: v - nb0.get(k, 0) for k, v in nobid_counts(st.a.bidder).items() if v - nb0.get(k, 0)}
     if not sender.ids:
         dc("start", "postgres")
         reconnect_db(st, dsn)
         return [Result("STA-05", NOT_TESTED, f"{STAND_NOTE}: при остановленной БД bidder не принял ни одной ставки из "
-                       f"{sender.failures}: {dict(sender.errors)}", ev(send_errors=dict(sender.errors), db_was_down=down))]
+                       f"{sender.failures}: {dict(sender.errors)}; причины no-bid по метрикам bidder: {nobid}",
+                       ev(send_errors=dict(sender.errors), db_was_down=down, nobid_reasons=nobid))]
     time.sleep(hold)
     pending, lag = group_state(st.r)
     growth = int(st.r.xlen(STREAM)) - x0
