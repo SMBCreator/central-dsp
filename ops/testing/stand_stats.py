@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -70,6 +71,7 @@ class Sender:
     def __init__(self, st, total, workers=8, pause=0.05):
         self.st, self.total, self.pause = st, total, pause
         self.ids, self.failures, self.lock = [], 0, threading.Lock()
+        self.errors = Counter()
         self.left = total
         self.threads = [threading.Thread(target=self._run, args=(i,)) for i in range(workers)]
 
@@ -83,9 +85,10 @@ class Sender:
                 b = self.st.bid("A", test=0, bidder=w % len(self.st.a.bidder))
                 with self.lock:
                     self.ids.append(b["id"])
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 with self.lock:
                     self.failures += 1
+                    self.errors[str(e)[:90]] += 1
             time.sleep(self.pause)
 
     def start(self):
@@ -204,6 +207,11 @@ def sta05(st, dsn, hold=25):
     sender = Sender(st, total=120)
     sender.start()
     sender.join()
+    if not sender.ids:
+        dc("start", "postgres")
+        reconnect_db(st, dsn)
+        return [Result("STA-05", NOT_TESTED, f"{STAND_NOTE}: при остановленной БД bidder не принял ни одной ставки из "
+                       f"{sender.failures}: {dict(sender.errors)}", ev(send_errors=dict(sender.errors), db_was_down=down))]
     time.sleep(hold)
     pending, lag = group_state(st.r)
     growth = int(st.r.xlen(STREAM)) - x0
@@ -221,7 +229,7 @@ def sta05(st, dsn, hold=25):
     return [Result("STA-05", status,
                    f"{STAND_NOTE}: PostgreSQL остановлен на ~{hold} с под потоком ставок; в Redis backlog "
                    f"xlen +{growth}, pending {pending}, lag {lag}; после start без перезапуска backend: {why}",
-                   ev(sent=len(sender.ids), send_failures=sender.failures, db_was_down=down, xlen_growth=growth,
+                   ev(sent=len(sender.ids), send_failures=sender.failures, send_errors=dict(sender.errors), db_was_down=down, xlen_growth=growth,
                       pending_during=pending, lag_during=lag, drained=drained, distinct_in_db=len(rows),
                       rows_total=sum(rows.values()), stats_bids_delta=delta))]
 
