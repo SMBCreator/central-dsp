@@ -203,8 +203,8 @@ jobs:
               assert name in s, name
           assert s['caddy']['environment']['DOMAIN'].startswith('http://'), 'stand Caddy: HTTP only'
           assert not s['caddy'].get('volumes'), 'stand Caddy: no bind-mounts (ENV-01), use configs'
-assert any(c['target'] == '/etc/caddy/Caddyfile' and c['source'] == 'caddyfile' for c in s['caddy']['configs']), 'stand Caddy must use the production Caddyfile'
-assert c['configs']['caddyfile']['file'].endswith('/Caddyfile'), 'caddyfile config must be the production Caddyfile'
+          assert any(c['target'] == '/etc/caddy/Caddyfile' and c['source'] == 'caddyfile' for c in s['caddy']['configs']), 'stand Caddy must use the production Caddyfile'
+          assert c['configs']['caddyfile']['file'].endswith('/Caddyfile'), 'caddyfile config must be the production Caddyfile'
           bidder_ports = s['bidder-go']['ports']
           assert len(bidder_ports) >= 1 and all(str(p['published']) in ('18090-18091', '18090', '18091') or '-' in str(p['published']) for p in bidder_ports), bidder_ports
           PY
