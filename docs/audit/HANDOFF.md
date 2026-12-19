@@ -62,7 +62,7 @@ CI на последнем PR (#21): все job зелёные, кроме `secu
 
 ## 7. Текущая задача и состояние
 
-Обновлено 2026-12-19. Репозиторий подключён к чату v0, tip `test/automation-harness` `a405532` (после слияния #39, Задача 4; сверено `git ls-remote`).
+Обновлено 2026-12-19. Репозиторий подключён к чату v0, tip `test/automation-harness` `46e160a` (после слияния #41, F-14; сверено `git fetch`).
 
 - Задача 1 (TGT-02 на дату МСК): сделана в ветке `fix/tgt02-msk-dates`, selftest 33 OK; PR #31 (head ef69af0): все job зелёные, включая stand (run 50267071929), Vercel красный игнорируется. Ждёт слияния владельцем.
 - Задача 2, часть 1 (PR #32, ветка `test/e2e-playwright-acc`): Playwright в `ops/testing/e2e`, frontend в `compose.ci-stand.yml` (порт 13000), в stand.yml шаги E2E (CRE-04, MAC-06, MAC-11, MAC-12) и CRE-03 (пересоздание контейнера backend). Сверка с планом сделана 2026-12-18: таблица и «проверено частично» в `pre_ssp_test_audit.md`; тесты усилены (MAC-12 по 30 макросам, скриншот CRE-04, CRE-03 через force-recreate), stand на c28e0a2 зелёный (run 50295279131). Vercel красный игнорируется (так же было на 5cda9ed). PR #32 переведён в ready; CI на 9d8377d (коммит с журналом) зелёный, stand run 50296772882, Vercel красный (внешний). Ждёт слияния владельцем.
@@ -76,3 +76,5 @@ CI на последнем PR (#21): все job зелёные, кроме `secu
 
 - F-13 слит (PR #38): токен share-ссылки в пути больше не пишется в access-лог Caddy. Решение владельца: подписанный `bid` в URL `/rtb/win|burl|imp|click|view|loss` остаётся в логе для диагностики (HMAC, TTL 6 ч, идемпотентно, цена ограничена ставкой).
 - Дальше (по порядку владельца): Задача 4 (mon11_14, mon12_13), Задача 5 (I, J, M, P), Задача 6 (k6), Задача 7 (финальная сверка).
+- 2026-12-19, #40 (`test/sta-02-05-08`): `test/automation-harness` 46e160a слит merge-коммитом (без конфликтов, без rebase/force). Шаг STA-05 в Stand строгий (continue-on-error убран), идёт до STA-02/STA-08 отдельным шагом со своим `stats-sta05.json`. Stand run 50510327734 на 72b1b5d зелёный, CI зелёный. STA-05 PASS: БД остановлена 25,7 с, отправлено 60, в БД 60, дублей 0, `rtb:events:dead` +0, `rtb_events_db_unavailable_total` +1. STA-05 ❌ -> 🟡, F-14 «исправлено, подтверждено на стенде», «Итого» пересчитано (`audit_summary.py --write`, 122 🟡, 0 ❌).
+- Дальше: (2) PR `test/F-14-followups` (replay на реальном PostgreSQL, флаппинг БД, QueryCanceledError в план); (3) F-15 диагностика `test/f15-bidder-204-diag` (draft); F-16 остаётся P2 (не чинить); затем ACC-10 (ZAP baseline).
