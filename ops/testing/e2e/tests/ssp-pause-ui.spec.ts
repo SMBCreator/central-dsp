@@ -45,6 +45,16 @@ test('SSP-05 (пауза партнёра через UI) и срок как TGT-
     if (before.every((s) => s === 200)) break
     await new Promise((r) => setTimeout(r, 1_000))
   }
+  if (before.some((x) => x !== 200)) {
+    const camp = await api.call('GET', `/campaigns/${stand.campaign_id}`)
+    console.log(`SSP-pause: диагностика, кампания стенда status=${camp.status} daily_budget=${camp.daily_budget} total_budget=${camp.total_budget}`)
+    const li = await api.call('GET', `/line-items/${stand.line_item_id}`, undefined, [200, 404, 405])
+    console.log(`SSP-pause: диагностика, группа ${JSON.stringify(li).slice(0, 600)}`)
+    for (const b of BIDDERS) {
+      const m = await (await fetch(`${b}/metrics`)).text().catch(() => '')
+      console.log(`SSP-pause: диагностика, no-bid метрики ${b}: ${m.split('\n').filter((l) => /no_?bid/i.test(l) && !l.startsWith('#') && !l.endsWith(' 0')).join(' | ').slice(0, 900)}`)
+    }
+  }
   expect(before, 'до паузы обе реплики отдают ставку партнёру (200)').toEqual(BIDDERS.map(() => 200))
 
   const context = await browser.newContext({ viewport: { width: 1360, height: 1000 } })
