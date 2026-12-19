@@ -28,6 +28,7 @@
 Exit: как run_suite.py (0 PASS, 1 FAIL, 2 CONFIG, 3 NOT TESTED).
 """
 import argparse
+import secrets as token_gen
 import json
 import os
 import re
@@ -206,15 +207,32 @@ def ssp09_vectors(c):
     ], key
 
 
+SHARE_VECTORS = ("path /api/share/public/{token}", "path /share/{token}")
+
+
+def share_request(c, base, vector, token):
+    """F-13: токен публичной ссылки отчёта лежит в ПУТИ (GET без авторизации), а не в /rtb/bid."""
+    path = "/api/share/public/" if vector == SHARE_VECTORS[0] else "/share/"
+    h = {"Host": c.a.proxy_host, VECTOR_HEADER: vector}
+    s, _, _ = http("GET", f"{base}{path}{token}?hours=24", None, h)
+    return s
+
+
 def ssp09(c):
     vectors, key = ssp09_vectors(c)
-    secrets = {"partner-token": c.partner("A")["token"], "rtb-api-token": c.a.internal_token}
+    share_token = token_gen.token_urlsafe(24)
+    secrets = {"partner-token": c.partner("A")["token"], "rtb-api-token": c.a.internal_token,
+               "share-token": share_token}
     statuses = {}
     for name, kw in vectors:
         for base in (c.a.proxy, c.a.ctl_nolog):
             s, _, _ = c.bid(base, kw.get("key", key), kw.get("headers"), kw.get("query", ""), kw.get("suffix", ""),
                             vector=name)
             statuses.setdefault(name, []).append(s)
+    for name in SHARE_VECTORS:
+        for base in (c.a.proxy, c.a.ctl_nolog):
+            statuses.setdefault(name, []).append(share_request(c, base, name, share_token))
+    n_vec = len(vectors) + len(SHARE_VECTORS)
     time.sleep(2)                        # журналы Caddy -> docker
     out = []
     logs = {}
@@ -225,20 +243,21 @@ def ssp09(c):
         logs[svc] = text
     access = {s: [ln for ln in t.splitlines() if '"http.log.access' in ln] for s, t in logs.items()}
     n_prod, n_ctl = len(access["caddy"]), len(access["caddy-ctl-nolog"])
-    if n_prod < len(vectors) or n_ctl < len(vectors):
+    if n_prod < n_vec or n_ctl < n_vec:
         return [Result("SSP-09:caddy", NOT_TESTED,
-                       f"в access-логе мало строк (caddy={n_prod}, ctl={n_ctl}, ожидалось >= {len(vectors)}): "
+                       f"в access-логе мало строк (caddy={n_prod}, ctl={n_ctl}, ожидалось >= {n_vec}): "
                        "формат лога не распознан, проверка не доказывает отсутствие утечки")]
     prod = leak_counts("\n".join(access["caddy"]), secrets)
     ctl = leak_counts("\n".join(access["caddy-ctl-nolog"]), secrets)
     detail_prod = {v: sorted(n) for v, n in prod.items()}
     out.append(Result("SSP-09:caddy", PASS if not prod else FAIL,
-                      f"{NOTE}. Access-лог боевого Caddyfile ({n_prod} строк, векторов {len(vectors)}): "
+                      f"{NOTE}. Access-лог боевого Caddyfile ({n_prod} строк, векторов {n_vec}): "
                       + ("секретов нет" if not prod else f"секреты в логе по векторам: {detail_prod}"),
                       {"leaks": detail_prod, "access_lines": n_prod, "statuses": statuses}))
     ctl_vecs = {v for v, n in ctl.items() if "partner-token" in n}
     expect = {"header X-CentralDSP-Token", "header X-SSP-Token (legacy)"}
     ctl_ok = expect <= ctl_vecs and "rtb-api-token" in {k for n in ctl.values() for k in n}
+    ctl_ok = ctl_ok and set(SHARE_VECTORS) <= {v for v, n in ctl.items() if "share-token" in n}
     out.append(Result("SSP-09:caddy:control", PASS if ctl_ok else FAIL,
                       "контроль (лог без маскирования): токен виден в заголовках, детектор его находит" if ctl_ok else
                       f"контроль слепой: без маскирования токен не найден в {sorted(expect - ctl_vecs)}",
