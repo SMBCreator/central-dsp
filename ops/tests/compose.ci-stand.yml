@@ -35,6 +35,59 @@ services:
     ports: !override
       - "127.0.0.1:18090-18091:8090"
 
+  # Задача 3 плана аудита: НАСТОЯЩИЙ Caddy с боевым ./Caddyfile без изменений (EVT-01, SSP-07, SSP-09).
+  # Отличия от продакшна (compose.prod.yml + Caddyfile): DOMAIN=http://ci-stand.local, т.е. HTTP на :80
+  # без TLS/ACME/HSTS-эффекта (HTTP/3 не публикуется), порт только на 127.0.0.1:18080, Host фиксирован,
+  # ACME_EMAIL фиктивный; образ и digest те же, что в compose.prod.yml. Сам Caddyfile не подменяется.
+  caddy:
+    image: caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
+    environment: &caddy_env
+      DOMAIN: http://ci-stand.local
+      ACME_EMAIL: ci-stand@example.invalid
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "127.0.0.1:18080:80"
+    depends_on: &caddy_deps
+      backend:
+        condition: service_healthy
+      bidder-go:
+        condition: service_started
+      frontend:
+        condition: service_started
+    healthcheck: &caddy_health
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - centraldsp
+
+  # Негативные контроли: файлы собирает `stand_caddy.py --make-controls` из боевого Caddyfile
+  # (каталог STAND_CADDY_DIR создаётся ДО `up`). Использовать только в стенде.
+  caddy-ctl-nostrip:
+    image: caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
+    environment: *caddy_env
+    volumes:
+      - ${STAND_CADDY_DIR:-./ops/tests/caddy-generated}/Caddyfile.nostrip:/etc/caddy/Caddyfile:ro
+    ports:
+      - "127.0.0.1:18081:80"
+    depends_on: *caddy_deps
+    healthcheck: *caddy_health
+    networks:
+      - centraldsp
+  caddy-ctl-nolog:
+    image: caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
+    environment: *caddy_env
+    volumes:
+      - ${STAND_CADDY_DIR:-./ops/tests/caddy-generated}/Caddyfile.nolog:/etc/caddy/Caddyfile:ro
+    ports:
+      - "127.0.0.1:18082:80"
+    depends_on: *caddy_deps
+    healthcheck: *caddy_health
+    networks:
+      - centraldsp
+
 networks:
   centraldsp:
     name: ${COMPOSE_PROJECT_NAME}-network

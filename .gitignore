@@ -80,3 +80,6 @@ htmlcov/
 coverage.xml
 bidder-go/bin/
 backend/uploads/
+
+# stand_caddy.py --make-controls (задача 3)
+ops/tests/caddy-generated/

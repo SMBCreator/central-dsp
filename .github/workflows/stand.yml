@@ -16,6 +16,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/stand.yml"
+      - "Caddyfile"
       - "ops/testing/**"
       - "ops/tests/stand.env"
       - "ops/tests/compose.ci-stand.yml"
@@ -56,10 +57,16 @@ jobs:
           pip install --require-hashes --no-deps --only-binary=:all: -r backend/requirements.lock
       - name: "Selftest набора проверок"
         run: python ops/testing/selftest.py 2>&1 | tee /tmp/stand-reports/selftest.log
-      - name: "Build and start stack (--scale bidder-go=2)"
+      - name: "Контрольные Caddyfile (из боевого, без срезания заголовков / без маскирования лога)"
+        run: |
+          CENTRALDSP_TEST_MODE=1 python ops/testing/stand_caddy.py --make-controls ops/tests/caddy-generated
+          grep -v '^[[:space:]]*#' Caddyfile | grep -q 'request_header -X-CentralDSP-Internal-Check'
+          ! grep -v '^[[:space:]]*#' ops/tests/caddy-generated/Caddyfile.nostrip | grep -q 'request_header -X-CentralDSP'
+          ! grep -v '^[[:space:]]*#' ops/tests/caddy-generated/Caddyfile.nolog | grep -q 'format filter'
+      - name: "Build and start stack (--scale bidder-go=2, + Caddy и два контрольных Caddy)"
         id: up
         run: |
-          docker compose up -d --build --wait --wait-timeout 300 --scale bidder-go=2 postgres redis backend scheduler bidder-go frontend
+          docker compose up -d --build --wait --wait-timeout 300 --scale bidder-go=2 postgres redis backend scheduler bidder-go frontend caddy caddy-ctl-nostrip caddy-ctl-nolog
           docker compose ps
       - name: "Реплики bidder-go и DNS-резолв имени из backend"
         if: steps.up.outcome == 'success'
@@ -100,10 +107,17 @@ jobs:
             --redis redis://127.0.0.1:16379/0 \
             --bidder http://127.0.0.1:18090 --bidder http://127.0.0.1:18091 \
             --backend http://127.0.0.1:18000 \
-            --proxy http://127.0.0.1:18080 --proxy-host 127.0.0.1:18080 \
+            --proxy http://127.0.0.1:18080 --proxy-host ci-stand.local \
             --run-id "${STAND_RUN_ID}e" \
-            --only evt02 --only evt03 --only evt04_mon03 --only mon01_02 --only mon04 --only mon07_09 --only mon17 \
+            --only evt01 --only evt02 --only evt03 --only evt04_mon03 --only mon01_02 --only mon04 --only mon07_09 --only mon17 \
             --json-out /tmp/stand-reports/events.json
+      - name: "Caddy: SSP-07 (срез внутреннего заголовка), SSP-09 (токены не в access-логе), контроли (stand_caddy.py)"
+        if: always() && steps.seed.outcome == 'success'
+        run: |
+          set -a; . ops/tests/stand.env; set +a
+          CENTRALDSP_TEST_MODE=1 python ops/testing/stand_caddy.py \
+            --stand-file /tmp/stand-private/stand.json --internal-token "$RTB_API_TOKEN" \
+            --run-id "${STAND_RUN_ID}c" --json-out /tmp/stand-reports/caddy.json
       - name: "Таргетинг D: TGT-01, 02, 12, 13, 14 (stand_targeting.py, 2 реплики, test=1 и бюджет на test=0)"
         if: always() && steps.seed.outcome == 'success'
         run: |
@@ -197,7 +211,8 @@ jobs:
         if: always() && steps.up.outcome != 'skipped'
         run: |
           docker compose ps -a > /tmp/stand-reports/compose-ps.txt 2>&1 || true
-          docker compose logs --no-color > /tmp/stand-reports/compose.log 2>&1 || true
+          # Без caddy-ctl-nolog: его access-лог содержит токены НАМЕРЕННО (негативный контроль SSP-09).
+          docker compose logs --no-color postgres redis backend scheduler bidder-go frontend caddy caddy-ctl-nostrip > /tmp/stand-reports/compose.log 2>&1 || true
       - name: "SSP-09, токены партнёров не в логах стека"
         if: always() && steps.seed.outcome == 'success'
         run: |
@@ -217,7 +232,7 @@ jobs:
           {
             echo "### Stand: compose, 2 реплики bidder-go"
             echo
-            for f in env ssp10-revoke targeting events acc09-secrets; do
+            for f in env ssp10-revoke targeting events acc09-secrets caddy; do
               test -f /tmp/stand-reports/$f.json || continue
               python - "$f" <<'PY'
           import json, sys
