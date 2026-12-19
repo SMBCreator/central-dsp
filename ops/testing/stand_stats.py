@@ -202,7 +202,17 @@ def nobid_counts(bidders):
     return out
 
 
-def sta05(st, dsn, hold=25):
+def backend_counter(a, name):
+    import re
+    import urllib.request
+    text = urllib.request.urlopen(a.backend[0].rstrip("/") + "/metrics", timeout=5).read().decode()
+    return sum(int(float(m.group(1))) for m in re.finditer(rf"^{name}(?:\{{[^}}]*\}})? ([0-9.e+]+)$", text, re.M))
+
+
+DEAD_STREAM = "rtb:events:dead"
+
+
+def sta05(st, dsn, hold=25, a=None):
     # Контроль: до остановки БД bidder торгует (ставка 200); её событие дренируется до базовой точки.
     t0, ready = time.time(), False
     while time.time() - t0 < 60 and not ready:
@@ -216,7 +226,10 @@ def sta05(st, dsn, hold=25):
     if not wait_idle(st.r):
         return [Result("STA-05", NOT_TESTED, "очередь не опустела до начала сценария")]
     b0, x0 = stats_bids(st), int(st.r.xlen(STREAM))
+    dead0 = int(st.r.xlen(DEAD_STREAM))
+    unavail0 = backend_counter(a, "rtb_events_db_unavailable_total") if a else None
     dc("stop", "postgres")
+    down_at = time.time()
     down = False
     async def probe():
         await (await asyncpg.connect(dsn, timeout=3)).close()
@@ -240,6 +253,7 @@ def sta05(st, dsn, hold=25):
     pending, lag = group_state(st.r)
     growth = int(st.r.xlen(STREAM)) - x0
     dc("start", "postgres")
+    db_down_seconds = round(time.time() - down_at, 1)
     if not reconnect_db(st, dsn):
         return [Result("STA-05", FAIL, "PostgreSQL не поднялся за 90 с после start")]
     drained = wait_idle(st.r, timeout=240)
@@ -247,15 +261,24 @@ def sta05(st, dsn, hold=25):
     delta = stats_bids(st) - b0
     verdict, why = judge_outage(sent_ids=sender.ids, rows_by_id=rows, stats_bids_delta=delta, db_was_down=down,
                                 xlen_growth=growth)
+    dead_delta = int(st.r.xlen(DEAD_STREAM)) - dead0
+    unavail_delta = backend_counter(a, "rtb_events_db_unavailable_total") - unavail0 if a else None
+    dups = sum(1 for n in rows.values() if n > 1)
+    if verdict and dead_delta:
+        verdict, why = False, f"{dead_delta} событий ушло в {DEAD_STREAM} из-за простоя БД"
     status = NOT_TESTED if verdict is None else (PASS if verdict and drained else FAIL)
     if verdict and not drained:
         why = "очередь не опустела за 240 с после восстановления БД (backend без перезапуска)"
     return [Result("STA-05", status,
-                   f"{STAND_NOTE}: PostgreSQL остановлен на ~{hold} с под потоком ставок; в Redis backlog "
+                   f"{STAND_NOTE}: PostgreSQL остановлен на {db_down_seconds} с под потоком ставок; отправлено {len(sender.ids)}, "
+                   f"в БД {len(rows)} (строк {sum(rows.values())}, дублей {dups}), в {DEAD_STREAM} +{dead_delta}, "
+                   f"rtb_events_db_unavailable_total +{unavail_delta}; в Redis backlog "
                    f"xlen +{growth}, pending {pending}, lag {lag}; после start без перезапуска backend: {why}",
                    ev(sent=len(sender.ids), send_failures=sender.failures, send_errors=dict(sender.errors), db_was_down=down, xlen_growth=growth,
                       pending_during=pending, lag_during=lag, drained=drained, distinct_in_db=len(rows),
-                      rows_total=sum(rows.values()), stats_bids_delta=delta))]
+                      rows_total=sum(rows.values()), stats_bids_delta=delta, duplicates=dups,
+                      dead_stream_delta=dead_delta, db_unavailable_total_delta=unavail_delta,
+                      db_down_seconds=db_down_seconds))]
 
 
 def summary_spend(api, campaign_id):
@@ -326,7 +349,7 @@ def main(argv=None):
     st = Stand(a, json.loads(Path(a.stand_file).read_text()))
     results = []
     try:
-        for name, fn in (("sta08", lambda: sta08(st, a)), ("sta05", lambda: sta05(st, a.dsn)),
+        for name, fn in (("sta08", lambda: sta08(st, a)), ("sta05", lambda: sta05(st, a.dsn, a=a)),
                          ("sta02", lambda: sta02(st))):
             if not want(name):
                 continue

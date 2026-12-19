@@ -207,10 +207,8 @@ jobs:
             --meta-json /tmp/stand-reports/meta.json --repo-root . \
             --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
             --run-id "$STAND_RUN_ID" --json-out /tmp/stand-reports/env.json
-      - name: "Раздел I: STA-05 (остановка БД), known-failing (stand_stats.py)"
-        # F-14, убрать continue-on-error после fix PR: пока events consumer теряет backlog при остановке БД, STA-05 красный.
-        # Результат остаётся в журнале (stats-sta05.json, Сводка); остальной Stand остаётся строгим.
-        continue-on-error: true
+      - name: "Раздел I: STA-05 (остановка БД, F-14), строгий (stand_stats.py)"
+        # Идёт до STA-02/STA-08 (порядок важен, см. F-15) и пишет отдельный stats-sta05.json.
         if: always() && steps.seed.outcome == 'success'
         run: |
           set -a; . ops/tests/stand.env; set +a
