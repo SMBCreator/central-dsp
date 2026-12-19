@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { ADMIN_EMAIL, ADMIN_PASSWORD, Api, BIDDERS, FRONTEND, bidStatus, loadStand, reloadFeeds, type PartnerCreds } from './stand'
+import { ADMIN_EMAIL, ADMIN_PASSWORD, Api, BIDDERS, FRONTEND, LANDING_HOST, makePng, bidStatus, loadStand, reloadFeeds, type PartnerCreds } from './stand'
 
 // Пауза SSP-партнёра через интерфейс кабинета (кнопка «Пауза» на /supply, не API) доходит до bidder.
 // Привязка к плану (docs/audit/pre_ssp_test_audit.md): в плане нет ID «SSP-pause». Партнёр «не в статусе торгов ->
@@ -15,10 +15,29 @@ const POLL_MS = 1_000
 
 let api: Api
 let partnerId = ''
+let creativeId = ''
 let creds: PartnerCreds
 
 test.beforeAll(async () => {
   api = await new Api().login()
+  // Креатив стенда к этому моменту уже в архиве (прежние проверки), поэтому для торгов создаётся свой.
+  const seedList = await api.call('GET', `/creatives?campaign_id=${stand.campaign_id}`)
+  const seed = seedList.find((c: { id: string }) => c.id === stand.creative_id)
+  const file = await api.upload(makePng(300, 250, 77))
+  const cr = await api.call('POST', '/creatives', {
+    campaign_id: stand.campaign_id,
+    line_item_id: stand.line_item_id,
+    type: 'banner',
+    subtype: 'static',
+    width: 300,
+    height: 250,
+    name: `e2e ${stand.run_id} ssp-pause`,
+    asset_url: file.url,
+    click_url: `https://${LANDING_HOST}/landing?utm_source=cdsp`,
+    counterparty_id: seed.counterparty_id,
+    kktu_code: seed.kktu_code,
+  })
+  creativeId = cr.id
   const p = await api.call('POST', '/supply-partners', { name: `e2e ${stand.run_id} ssp-pause`, currency: 'RUB', billing_event: 'burl', qps_limit: 1000 })
   partnerId = p.id
   const tok = await api.call('POST', `/supply-partners/${p.id}/token`)
@@ -28,6 +47,7 @@ test.beforeAll(async () => {
 })
 
 test.afterAll(async () => {
+  if (creativeId) await api.call('PATCH', `/creatives/${creativeId}`, { status: 'archived' }, [200, 404])
   if (partnerId) await api.call('PATCH', `/supply-partners/${partnerId}`, { status: 'archived' }, [200, 404, 422])
 })
 
