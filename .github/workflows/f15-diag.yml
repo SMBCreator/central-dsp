@@ -29,6 +29,7 @@ jobs:
           - { name: continuous-kill, stream: continuous, prelude: none }
           - { name: until-kill-kill, stream: until-kill, prelude: none }
           - { name: continuous-restart-then-kill, stream: continuous, prelude: restart }
+          - { name: continuous-after-sta-suite, stream: continuous, prelude: none, suite: full }
     env:
       COMPOSE_PROJECT_NAME: centraldsp-ci-stand-${{ github.run_id }}-${{ strategy.job-index }}
       COMPOSE_FILE: compose.yml:ops/tests/compose.ci-stand.yml
@@ -60,6 +61,21 @@ jobs:
           CENTRALDSP_TEST_MODE=1 python ops/testing/seed_stand.py \
             --api-url http://127.0.0.1:18000 --allow-host 127.0.0.1 \
             --run-id "$STAND_RUN_ID" --out /tmp/stand-private/stand.json
+      - name: "Предварительно: полный набор STA-08 + STA-05 + STA-02 в этом же стенде (только вариант after-sta-suite)"
+        # Проверка гипотезы «F-15 - порядок шагов Stand»: тот же стенд проходит остановку postgres (STA-05),
+        # поток test=0 (STA-08/STA-02) и рестарт consumer, и только потом SIGKILL backend под потоком.
+        if: matrix.suite == 'full' && steps.seed.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -a; . ops/tests/stand.env; set +a
+          CENTRALDSP_TEST_MODE=1 CDSP_STAND_TEST0=1 python ops/testing/stand_stats.py \
+            --stand-file /tmp/stand-private/stand.json \
+            --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
+            --redis redis://127.0.0.1:16379/0 \
+            --bidder http://127.0.0.1:18090 --bidder http://127.0.0.1:18091 \
+            --backend http://127.0.0.1:18000 \
+            --admin-email "stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" --admin-password 'Stand-Seed-Pass-2026!' \
+            --run-id "${STAND_RUN_ID}s" --json-out /tmp/stand-reports/stats-suite-${{ matrix.name }}.json 2>&1 | tee /tmp/stand-reports/suite-${{ matrix.name }}.log
       - name: "F-15: SIGKILL backend под потоком, 10 минут наблюдения (f15_diag.py)"
         if: steps.seed.outcome == 'success'
         run: |
