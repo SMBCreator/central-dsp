@@ -318,7 +318,7 @@ def main(argv=None):
     for fn in (ssp07, evt01_control, ssp09):
         results.extend(fn(c))
     for r in results:
-        print(f"  {r.status:<10} {r.id:<24} {r.detail[:300]}")
+        print(f"  {r.status:<10} {r.id:<24} {r.detail[:1500]}")
     verdict = overall(results)
     if a.json_out:
         dump(results, a.json_out, {"run_id": a.run_id, "verdict": verdict, "note": NOTE})
