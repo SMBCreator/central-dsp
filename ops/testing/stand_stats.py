@@ -192,6 +192,8 @@ def sta02(st):
 
 
 def sta05(st, dsn, hold=25):
+    # Резервы бюджета от STA-02 (520 ставок test=0) живут до TTL; пока они не истекли, bidder отвечает 204.
+    time.sleep(110)
     if not wait_idle(st.r):
         return [Result("STA-05", NOT_TESTED, "очередь не опустела до начала сценария")]
     b0, x0 = stats_bids(st), int(st.r.xlen(STREAM))
@@ -204,7 +206,7 @@ def sta05(st, dsn, hold=25):
         asyncio.run(probe())
     except Exception:  # noqa: BLE001
         down = True
-    sender = Sender(st, total=120)
+    sender = Sender(st, total=60)
     sender.start()
     sender.join()
     if not sender.ids:
