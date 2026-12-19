@@ -47,6 +47,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report import CONFIG, EXIT_CODES, FAIL, NOT_TESTED, PASS, Result, dump, overall  # noqa: E402
+from money_judges import (judge_late_win, judge_loss_control, judge_loss_release, judge_race,  # noqa: E402
+                          judge_ttl_release)
 from simclient import TOKEN_HEADER, make_bid_request  # noqa: E402
 
 import asyncpg  # noqa: E402
@@ -127,6 +129,17 @@ class Stand:
 
     def pending(self, bid_id):
         return self.r.zscore("pending:bids", bid_id) is not None
+
+    def reserve_expired_total(self):
+        """Сумма bidder_reserve_expired_total по репликам bidder; None, если /metrics недоступен."""
+        total = 0
+        for base in self.a.bidder:
+            code, body, _ = http("GET", f"{base}/metrics")
+            m = re.search(rb"^bidder_reserve_expired_total(?:\{[^}]*\})?\s+([0-9.eE+-]+)", body, re.M)
+            if code != 200 or not m:
+                return None
+            total += int(float(m.group(1)))
+        return total
 
     def stats_sum(self):
         row = self.q("SELECT coalesce(sum(wins),0) w, coalesce(sum(impressions),0) i, coalesce(sum(clicks),0) c, "
@@ -501,21 +514,35 @@ def mon07_09(st):
 
 
 def mon11_14(st):
-    """Loss освобождает резерв один раз (две реплики bidder); гонка win и loss не ломает деньги.
+    """MON-11: loss освобождает резерв один раз (две реплики bidder, 3 loss подряд). MON-14: 10 гонок win||loss.
     Инвариант по завершении: резерв вернулся к исходному, avail уменьшился ровно на списанное по ledger."""
     res0, av0, led0 = st.reserved(), st.avail(), st.ledger_spend_total()
+    # контроль: без loss резерв удерживается и бид в pending:bids (иначе «вернулся» ничего не доказывает)
+    c = st.bid("B")
+    cost_c = Decimal(str(c["price"])) / 1000
+    time.sleep(1)
+    res_c, pend_c = st.reserved(), st.pending(c["id"])
+    ctl_ok = judge_loss_control(reserve=cost_c, res0=res0, res_bid=res_c, pending_bid=pend_c)
+    st.cb(c["_urls"]["lurl"], ("bidder", 0), loss=102)
+    res0, av0, led0 = st.reserved(), st.avail(), st.ledger_spend_total()   # база после уборки контроля
     b = st.bid("B")
     reserve = Decimal(str(b["price"])) / 1000
-    res_bid = st.reserved()
+    res_bid, pend_bid = st.reserved(), st.pending(b["id"])
     codes = [st.cb(b["_urls"]["lurl"], ("bidder", i % len(st.a.bidder)), loss=102)[0] for i in range(3)]
-    res_after = st.reserved()
-    ok11 = (same_money(res_bid - res0, reserve) and same_money(res_after, res0) and not st.pending(b["id"])
-            and st.spend(b["id"])[0] == 0)
+    res_after, av_after, pend_after = st.reserved(), st.avail(), st.pending(b["id"])
+    n_spend = st.spend(b["id"])[0]
+    ok11 = judge_loss_release(reserve=reserve, res0=res0, res_bid=res_bid, res_after=res_after, av0=av0,
+                              av_after=av_after, pending_after=pend_after, spend_n=n_spend) and pend_bid
     out = [Result("MON-11", PASS if ok11 else FAIL,
-                  f"{STAND_NOTE}: резерв +{res_bid - res0} на ставку, после 3 loss (обе реплики) "
-                  f"{'вернулся ровно один раз' if ok11 else f'res {res0}->{res_bid}->{res_after}'}",
-                  ev(codes=codes, reserve=reserve, res_before=res0, res_bid=res_bid, res_after=res_after))]
-    race = []
+                  f"{STAND_NOTE}: резерв +{res_bid - res0} на ставку (в pending:bids), после 3 loss (обе реплики) "
+                  f"{'вернулся ровно один раз, avail без изменений' if ok11 else f'res {res0}->{res_bid}->{res_after}, avail {av0}->{av_after}, pending {pend_after}, списаний {n_spend}'}",
+                  ev(codes=codes, reserve=reserve, res_before=res0, res_bid=res_bid, res_after=res_after,
+                     avail_before=av0, avail_after=av_after, pending_after=pend_after, spends=n_spend)),
+           Result("MON-11:control", PASS if ctl_ok else FAIL,
+                  f"контроль: без loss резерв удержан (+{res_c - res0} на {cost_c}) и бид в pending:bids"
+                  if ctl_ok else f"контроль слепой: без loss резерв {res_c} (ждали +{cost_c}), pending={pend_c}",
+                  ev(reserve=cost_c, res_held=res_c, pending=pend_c))]
+    race, outcomes = [], Counter()
     for i in range(10):
         b = st.bid("B")
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -524,14 +551,17 @@ def mon11_14(st):
             race.append((b["id"], fw.result()[0], fl.result()[0]))
     time.sleep(1)
     spends = {bid: st.spend(bid) for bid, _, _ in race}
-    multi = {k: v for k, v in spends.items() if v[0] > 1}
+    for v in spends.values():
+        outcomes["списан" if v[0] else "не списан"] += 1
     res1, av1, led1 = st.reserved(), st.avail(), st.ledger_spend_total()
     spent = led1 - led0
-    ok14 = not multi and same_money(res1, res0) and same_money(av0 - av1, spent)
+    ok14 = judge_race(spends=spends, res0=res0, res1=res1, avail_delta=av0 - av1, ledger_delta=spent)
     out.append(Result("MON-14", PASS if ok14 else FAIL,
-                      f"{STAND_NOTE}: 10 гонок win||loss: списаний {sum(v[0] for v in spends.values())}, "
-                      f"резерв {res0}->{res1}, avail -{av0 - av1}, ledger +{spent}",
-                      ev(res0=res0, res1=res1, avail_delta=av0 - av1, ledger_delta=spent, multi=len(multi))))
+                      f"{STAND_NOTE}: 10 гонок win||loss: списаний {sum(v[0] for v in spends.values())} "
+                      f"({dict(outcomes)}), резерв {res0}->{res1}, avail -{av0 - av1}, ledger +{spent}",
+                      ev(res0=res0, res1=res1, avail_delta=av0 - av1, ledger_delta=spent, outcomes=dict(outcomes),
+                         multi=sum(1 for v in spends.values() if v[0] > 1),
+                         http=[(w, l) for _, w, l in race])))
     return out
 
 
@@ -549,26 +579,38 @@ def mon17(st):
 
 
 def mon12_13(st, bid, placed_at):
-    """Ставка без callback: резерв освобождён sweeper'ом к дедлайну; поздний win после этого —
-    досписание по ledger один раз, резерв не уходит в минус."""
+    """MON-12: ставка без callback, резерв снят sweeper'ом по TTL (90 с, константа bidder, полная длительность).
+    MON-13: поздний win после снятия — одно досписание по ledger, резерв не в минус (политика кода)."""
     deadline = placed_at + 90 + 30
+    first_poll_pending = st.pending(bid["id"])
     while time.time() < deadline and st.pending(bid["id"]):
         time.sleep(3)
     released_in = round(time.time() - placed_at)
-    ok12 = not st.pending(bid["id"])
+    pending_after = st.pending(bid["id"])
+    expired_now = st.reserve_expired_total()
+    exp_delta = None if expired_now is None or bid.get("_expired0") is None else expired_now - bid["_expired0"]
+    ttl_set = bid.get("_ttl_set")
+    ok12 = judge_ttl_release(ttl_set=ttl_set, released_in=released_in, pending_after=pending_after,
+                             expired_metric_delta=exp_delta) and bid.get("_pending0") is True
     out = [Result("MON-12", PASS if ok12 else FAIL,
-                  f"{STAND_NOTE}: резерв без callback снят через ~{released_in} с (TTL 90 с + интервал sweeper)"
-                  if ok12 else f"резерв не снят за {released_in} с", ev(released_in_s=released_in))]
+                  f"{STAND_NOTE}: дедлайн pending:bids = ставка + {'?' if ttl_set is None else format(ttl_set, '.0f')} с, резерв без callback снят через "
+                  f"{'<= ' if not first_poll_pending else '~'}{released_in} с (TTL 90 с + тик sweeper 5 с), "
+                  f"bidder_reserve_expired_total +{exp_delta}",
+                  ev(released_in_s=released_in, ttl_set_s=ttl_set, pending_at_placement=bid.get("_pending0"),
+                     pending_at_first_poll=first_poll_pending, pending_after=pending_after,
+                     reserve_expired_delta=exp_delta))]
     res0, av0, led0 = st.reserved(), st.avail(), st.ledger_spend_total()
     codes = [st.cb(bid["_urls"]["nurl"], via, price=CLEAR_CPM)[0] for via in backends(st) * 2]
     n, s = st.spend(bid["id"])
     res1, av1, led1 = st.reserved(), st.avail(), st.ledger_spend_total()
-    ok13 = ((n, s) == (1, CLEAR_COST) and same_money(res1, res0) and res1 >= 0
-            and same_money(av0 - av1, led1 - led0) and same_money(led1 - led0, CLEAR_COST))
+    ok13 = judge_late_win(spend=(n, s), cost=CLEAR_COST, res0=res0, res1=res1, avail_delta=av0 - av1,
+                          ledger_delta=led1 - led0)
     out.append(Result("MON-13", PASS if ok13 else FAIL,
-                      f"{STAND_NOTE}: поздний win после снятия резерва -> одно досписание {s}, резерв {res0}->{res1}, "
-                      f"avail -{av0 - av1} (политика: поставленный показ оплачивается)",
-                      ev(codes=codes, spend_n=n, spend=s, res0=res0, res1=res1, avail_delta=av0 - av1)))
+                      f"{STAND_NOTE}: поздний win после снятия резерва (4 вызова на 2 реплики) -> одно досписание {s}, "
+                      f"резерв {res0}->{res1}, avail -{av0 - av1}, ledger +{led1 - led0} "
+                      f"(политика: поставленный показ оплачивается). Поздний burl (режим burl) не проверяется: см. план",
+                      ev(codes=codes, spend_n=n, spend=s, res0=res0, res1=res1, avail_delta=av0 - av1,
+                         ledger_delta=led1 - led0)))
     return out
 
 
@@ -630,8 +672,12 @@ def main(argv=None):
             else:
                 results += mon11_14(st)
         if want(mon12_13):
+            expired0 = st.reserve_expired_total()
             late = st.bid("B")
             placed = time.time()
+            score = st.r.zscore("pending:bids", late["id"])
+            late.update(_pending0=score is not None, _ttl_set=None if score is None else score - placed,
+                        _expired0=expired0)
         for fn in SCENARIOS:
             if not want(fn):
                 continue

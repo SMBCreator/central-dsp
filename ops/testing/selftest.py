@@ -496,6 +496,43 @@ class SelfTest(unittest.TestCase):
         self.assertNotIn("tok-abcdef0123456789", json.dumps(found))
         self.assertEqual(stand_caddy.leak_counts("not json rtb-secret-0123456789", secrets_), {"?": {"rtb-api-token": 1}})
 
+    def test_mon11_14_judges_pass_good_and_fail_each_violation(self):
+        from decimal import Decimal as D
+        from money_judges import (judge_late_win, judge_loss_control, judge_loss_release, judge_race,
+                                  judge_ttl_release)
+        r = D("0.05")
+        good = dict(reserve=r, res0=D("1"), res_bid=D("1.05"), res_after=D("1"), av0=D("100"), av_after=D("100"),
+                    pending_after=False, spend_n=0)
+        self.assertTrue(judge_loss_release(**good))
+        for bad in ({"res_after": D("1.05")},            # резерв не вернулся
+                    {"res_after": D("0.95")},            # вернулся дважды
+                    {"av_after": D("99.95")},            # avail не восстановлен
+                    {"pending_after": True},             # бид остался в pending:bids
+                    {"spend_n": 1},                      # loss привёл к списанию
+                    {"res_bid": D("1.5")}):              # резерв не на цену ставки
+            self.assertFalse(judge_loss_release(**{**good, **bad}), bad)
+        self.assertTrue(judge_loss_control(reserve=r, res0=D("1"), res_bid=D("1.05"), pending_bid=True))
+        self.assertFalse(judge_loss_control(reserve=r, res0=D("1"), res_bid=D("1"), pending_bid=True))
+        self.assertFalse(judge_loss_control(reserve=r, res0=D("1"), res_bid=D("1.05"), pending_bid=False))
+        spends = {"a": (1, D("0.03")), "b": (0, D("0"))}
+        race = dict(spends=spends, res0=D("1"), res1=D("1"), avail_delta=D("0.03"), ledger_delta=D("0.03"))
+        self.assertTrue(judge_race(**race))
+        self.assertFalse(judge_race(**{**race, "spends": {**spends, "c": (2, D("0.06"))}}))      # двойное списание
+        self.assertFalse(judge_race(**{**race, "res1": D("1.05")}))                              # резерв завис
+        self.assertFalse(judge_race(**{**race, "avail_delta": D("0.06")}))                       # avail расходится с ledger
+        ttl = dict(ttl_set=90.0, released_in=95, pending_after=False, expired_metric_delta=1)
+        self.assertTrue(judge_ttl_release(**ttl))
+        self.assertTrue(judge_ttl_release(**{**ttl, "expired_metric_delta": None}))
+        for bad in ({"ttl_set": 600.0}, {"ttl_set": None}, {"released_in": 150}, {"pending_after": True},
+                    {"expired_metric_delta": 0}):
+            self.assertFalse(judge_ttl_release(**{**ttl, **bad}), bad)
+        late = dict(spend=(1, D("0.03")), cost=D("0.03"), res0=D("1"), res1=D("1"), avail_delta=D("0.03"),
+                    ledger_delta=D("0.03"))
+        self.assertTrue(judge_late_win(**late))
+        for bad in ({"spend": (2, D("0.06"))}, {"spend": (0, D("0"))}, {"res1": D("-0.03")},
+                    {"avail_delta": D("0"), "ledger_delta": D("0.03")}, {"spend": (1, D("0.3"))}):
+            self.assertFalse(judge_late_win(**{**late, **bad}), bad)
+
     def test_stand_caddy_guard(self):
         import stand_caddy
         a = stand_caddy.argparse.Namespace(proxy="http://127.0.0.1:18080", ctl_nostrip="http://127.0.0.1:18081",
