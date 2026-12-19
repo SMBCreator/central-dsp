@@ -22,6 +22,11 @@ event_type IN ('bid','loss') для Go-трафика.
     останавливать весь поток;
   * bootstrap группы — с «0» (всё, что есть в стриме) или с курсора из БД;
     курсор пишется в той же транзакции, что и батч;
+  * F-14: «БД недоступна» != «событие плохое». Ошибка соединения/таймаут записи
+    (см. is_db_unavailable) не считается неудачной доставкой: consumer не
+    перечитывает pending (каждое чтение XREADGROUP/XAUTOCLAIM увеличивает
+    times_delivered и за MAX_DELIVERIES итераций backlog целиком уходил бы в
+    dead-stream), а ждёт восстановления БД с ограниченным backoff, не делая XACK;
   * gauges rtb_events_stream_length / pending / lag — для алерта на отставание
     и потерю по MAXLEN (стрим на стороне Go ограничен ~200k событий).
 
@@ -53,6 +58,43 @@ CLAIM_IDLE_MS = int(os.getenv("RTB_EVENTS_CLAIM_IDLE_MS", "60000"))
 MAX_DELIVERIES = int(os.getenv("RTB_EVENTS_MAX_DELIVERIES", "5"))
 # Как часто (сек) обновлять gauges стрима.
 GAUGE_EVERY_S = 5.0
+# Потолок backoff при недоступной БД (сек) и таймаут одной пробы SELECT 1.
+DB_BACKOFF_MAX_S = float(os.getenv("RTB_EVENTS_DB_BACKOFF_MAX_S", "30"))
+DB_PROBE_TIMEOUT_S = float(os.getenv("RTB_EVENTS_DB_PROBE_TIMEOUT_S", "5"))
+
+class DBUnavailable(Exception):
+    """БД недоступна (соединение/таймаут): событие не виновато, доставку не считаем."""
+
+
+_DB_DOWN_NAMES = frozenset({
+    "OperationalError", "InterfaceError", "PostgresConnectionError", "ConnectionDoesNotExistError",
+    "ConnectionFailureError", "CannotConnectNowError", "TooManyConnectionsError",
+    "AdminShutdownError", "CrashShutdownError", "ClientCannotConnectError",
+    "QueryCanceledError", "InterfaceWarning",
+})
+# SQLSTATE: 08 connection exception, 57P01-03 shutdown/cannot connect, 53300 too many connections.
+_DB_DOWN_SQLSTATE_PREFIXES = ("08", "57P0", "53300")
+
+
+def is_db_unavailable(exc: BaseException | None) -> bool:
+    """Ошибка относится к недоступности БД, а не к содержимому события.
+
+    Обходит цепочку __cause__/__context__. Ошибки данных и нарушения ограничений
+    (DataError, IntegrityConstraintViolation, ...) сюда НЕ попадают: это poison.
+    """
+    seen = 0
+    while exc is not None and seen < 8:
+        if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError, OSError)):
+            return True
+        if type(exc).__name__ in _DB_DOWN_NAMES or any(c.__name__ in _DB_DOWN_NAMES for c in type(exc).__mro__):
+            return True
+        code = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        if isinstance(code, str) and code.startswith(_DB_DOWN_SQLSTATE_PREFIXES):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
 
 _UUID_FIELDS = ("campaign_id", "line_item_id", "creative_id", "supply_partner_id")
 
@@ -245,11 +287,46 @@ async def _quarantine(redis, entries) -> int:
         payload["_src_id"] = entry_id
         payload["_consumer"] = CONSUMER
         await redis.xadd(DEAD_STREAM, payload, maxlen=10_000, approximate=True)
+        _inc("rtb_events_dead_total")
         ids.append(entry_id)
     if ids:
         await redis.xack(STREAM, GROUP, *ids)
         logger.error("events consumer: %d poison event(s) moved to %s: %s", len(ids), DEAD_STREAM, ids[:5])
     return len(ids)
+
+
+def _inc(name: str, n: int = 1) -> None:
+    try:
+        import obs_metrics
+
+        obs_metrics.inc(name, n)
+    except Exception:  # noqa: BLE001 — метрики не должны ломать поток
+        logger.debug("metric %s not recorded", name, exc_info=True)
+
+
+async def wait_for_db(pool, stop: asyncio.Event, *, sleep=None) -> float:
+    """Ждать, пока БД ответит на SELECT 1; backoff 1s -> DB_BACKOFF_MAX_S.
+    Redis при этом не трогаем: pending остаётся нетронутым, times_delivered не растёт.
+    Возвращает, сколько секунд ждали."""
+    started = time.monotonic()
+    delay = 1.0
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(pool.fetchval("SELECT 1"), timeout=DB_PROBE_TIMEOUT_S)
+            return time.monotonic() - started
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.warning("events consumer: DB still unavailable; next probe in %.0fs", delay)
+        try:
+            if sleep is not None:
+                await sleep(delay)
+            else:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+        delay = min(delay * 2, DB_BACKOFF_MAX_S)
+    return time.monotonic() - started
 
 
 async def _poisoned_ids(redis, ids: list[str]) -> set[str]:
@@ -281,7 +358,14 @@ async def _handle_entries(redis, pool, entries, *, poison_check: bool) -> tuple[
             if not entries:
                 return 0, None
     ids, items = _split_entries(entries)
-    await persist_batch(pool, items, last_id=ids[-1])
+    try:
+        await persist_batch(pool, items, last_id=ids[-1])
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        if is_db_unavailable(e):
+            raise DBUnavailable(str(e)) from e
+        raise
     await redis.xack(STREAM, GROUP, *ids)
     return len(ids), ids[-1]
 
@@ -334,6 +418,7 @@ async def refresh_gauges(redis, obs_metrics) -> None:
     try:
         length = await redis.xlen(STREAM)
         obs_metrics.set_gauge("rtb_events_stream_length", length)
+        obs_metrics.set_gauge("rtb_events_dead_length", await redis.xlen(DEAD_STREAM))
         for g in await redis.xinfo_groups(STREAM):
             if g.get("name") == GROUP:
                 _last_pending = int(g.get("pending", 0))
@@ -432,6 +517,15 @@ async def run_forever(stop: asyncio.Event) -> None:
                 obs_metrics.inc("rtb_events_consumed_total", n)
         except asyncio.CancelledError:
             raise
+        except DBUnavailable as e:
+            # F-14: БД лежит. Не XACK, не перечитываем pending (не растим
+            # times_delivered), ждём БД; потом читаем pending с «0».
+            obs_metrics.inc("rtb_events_db_unavailable_total")
+            logger.error("events consumer: DB unavailable (%s); events stay pending, waiting", e)
+            from_id = "0"
+            waited = await wait_for_db(pool, stop)
+            logger.warning("events consumer: DB is back after %.0fs; replaying pending", waited)
+            backoff = 1.0
         except Exception:
             obs_metrics.inc("rtb_events_consumer_errors_total")
             logger.exception("events consumer iteration failed; retry in %.0fs", backoff)

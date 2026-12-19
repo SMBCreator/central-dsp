@@ -461,3 +461,179 @@ def test_task_death_is_logged_and_counted(caplog):
     assert any("events consumer task died" in rec.message for rec in caplog.records)
     assert 'rtb_events_consumer_errors_total 1' in obs_metrics.render_prometheus()
     obs_metrics.reset_for_tests()
+
+
+# ---------------------------------------------------------------------------
+# F-14: БД недоступна дольше окна MAX_DELIVERIES != ядовитые события.
+# ---------------------------------------------------------------------------
+
+class _DbDownError(ConnectionError):
+    """Как asyncpg.PostgresConnectionError / OSError при остановленной БД."""
+
+
+class _DownPool(FakePool):
+    def acquire(self):
+        raise _DbDownError("connection refused")
+
+    async def fetchval(self, *a, **k):
+        raise _DbDownError("connection refused")
+
+
+def test_f14_classifier_separates_db_down_from_bad_data():
+    import asyncpg
+
+    assert ec.is_db_unavailable(ConnectionRefusedError())
+    assert ec.is_db_unavailable(asyncio.TimeoutError())
+    assert ec.is_db_unavailable(asyncpg.PostgresConnectionError("x"))
+    assert ec.is_db_unavailable(asyncpg.InterfaceError("connection is closed"))
+    wrapped = RuntimeError("wrap")
+    wrapped.__cause__ = OSError("down")
+    assert ec.is_db_unavailable(wrapped)
+    assert not ec.is_db_unavailable(asyncpg.DataError("bad"))
+    assert not ec.is_db_unavailable(asyncpg.UniqueViolationError("dup"))
+    assert not ec.is_db_unavailable(RuntimeError("pg failed mid-transaction"))
+
+
+def test_f14_db_outage_longer_than_window_loses_no_events(monkeypatch):
+    """Было: каждая итерация перечитывала pending -> times_delivered >= MAX ->
+    все события в dead-stream. Стало: БД лежит 20 итераций, dead пуст, pending цел,
+    после восстановления всё записано без дублей."""
+    async def run():
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        for i in range(60):
+            await r.xadd(ec.STREAM, _bid_fields(bid_id=f"b{i}"))
+        monkeypatch.setattr(ec, "MAX_DELIVERIES", 3)
+        down, stop = _DownPool(), asyncio.Event()
+        sleeps = []
+
+        async def fake_sleep(d):
+            sleeps.append(d)
+            if len(sleeps) >= 20:
+                down.__class__ = FakePool   # БД вернулась
+
+        # Первая доставка падает по недоступности БД.
+        with pytest.raises(ec.DBUnavailable):
+            await ec.process_once(r, down, from_id=">")
+        waited = await ec.wait_for_db(down, stop, sleep=fake_sleep)
+        assert waited >= 0 and len(sleeps) == 20
+        assert max(sleeps) == ec.DB_BACKOFF_MAX_S          # backoff ограничен
+        assert await r.xlen(ec.DEAD_STREAM) == 0
+        assert (await r.xpending(ec.STREAM, ec.GROUP))["pending"] == 60   # не XACK
+
+        pool = FakePool()
+        n, _ = await ec.process_once(r, pool, from_id="0")
+        assert n == 60
+        assert await r.xlen(ec.DEAD_STREAM) == 0
+        assert len(pool.inserted_rows()) == 60 and pool.bids_bumped() == 60
+        assert (await r.xpending(ec.STREAM, ec.GROUP))["pending"] == 0
+
+    asyncio.run(run())
+
+
+def test_f14_run_forever_survives_db_outage(monkeypatch):
+    """Интеграция цикла: DBUnavailable -> ожидание БД -> pending записан, dead пуст."""
+    import types
+
+    async def run():
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        for i in range(10):
+            await r.xadd(ec.STREAM, _bid_fields(bid_id=f"b{i}"))
+        monkeypatch.setattr(ec, "BLOCK_MS", 10)
+        state = {"up": False, "probes": 0}
+        good = FakePool()
+
+        class FlakyPool(FakePool):
+            def acquire(self):
+                if not state["up"]:
+                    raise _DbDownError("refused")
+                return good.acquire()
+
+            async def fetchval(self, *a, **k):
+                state["probes"] += 1
+                if state["probes"] >= 3:
+                    state["up"] = True
+                if not state["up"]:
+                    raise _DbDownError("refused")
+                return None
+
+        pool = FlakyPool()
+        monkeypatch.setitem(sys.modules, "cache", types.SimpleNamespace(get_redis=lambda: r))
+
+        async def get_pool():
+            return pool
+
+        monkeypatch.setitem(sys.modules, "db", types.SimpleNamespace(get_pool=get_pool))
+        monkeypatch.setattr(ec, "DB_BACKOFF_MAX_S", 0.01)
+        stop = asyncio.Event()
+        task = asyncio.create_task(ec.run_forever(stop))
+        for _ in range(300):
+            await asyncio.sleep(0.02)
+            if len(good.inserted_rows()) == 10:
+                break
+        stop.set()
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+        assert len(good.inserted_rows()) == 10
+        assert await r.xlen(ec.DEAD_STREAM) == 0
+
+    asyncio.run(run())
+
+
+def test_f14_poison_still_quarantined_with_db_ok(monkeypatch):
+    """Ошибка данных (не соединение) по-прежнему ведёт в dead-stream после N попыток."""
+    async def run():
+        import asyncpg
+
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        pid = await r.xadd(ec.STREAM, _bid_fields(bid_id="poison"))
+        monkeypatch.setattr(ec, "MAX_DELIVERIES", 3)
+
+        class DataErrPool(FakePool):
+            def acquire(self):
+                raise asyncpg.DataError("invalid input syntax")
+
+        bad = DataErrPool()
+        for fid in (">", "0"):
+            with pytest.raises(asyncpg.DataError):      # не DBUnavailable
+                await ec.process_once(r, bad, from_id=fid)
+        assert (await ec.process_once(r, bad, from_id="0"))[0] == 0
+        dead = await r.xrange(ec.DEAD_STREAM)
+        assert len(dead) == 1 and dead[0][1]["_src_id"] == pid
+
+    asyncio.run(run())
+
+
+def test_f14_replay_from_dead_is_idempotent_and_no_double_count():
+    from ops.replay_dead_events import replay_dead
+
+    async def run():
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.xgroup_create(ec.STREAM, ec.GROUP, id="0", mkstream=True)
+        ids = [await r.xadd(ec.STREAM, _bid_fields(bid_id=f"d{i}")) for i in range(3)]
+        entries = await r.xrange(ec.STREAM)
+        await ec._quarantine(r, entries)
+        assert await r.xlen(ec.DEAD_STREAM) == 3
+
+        pool = FakePool()
+        s1 = await replay_dead(r, pool)
+        assert s1["replayed"] == 3 and s1["failed"] == 0
+        assert sorted(row[1] for row in pool.inserted_rows()) == ["d0", "d1", "d2"]
+        assert pool.bids_bumped() == 3
+        assert await r.xlen(ec.DEAD_STREAM) == 0
+
+        # Повторное попадание тех же событий в dead (напр. XDEL не дошёл) -> без дублей.
+        for i, (sid, f) in enumerate(entries):
+            await r.xadd(ec.DEAD_STREAM, {**f, "_src_id": sid})
+        s2 = await replay_dead(r, pool)
+        assert s2["replayed"] == 0 and s2["skipped_duplicate"] == 3
+        assert pool.bids_bumped() == 3 and len(pool.inserted_rows()) == 3
+        assert ids  # stream ids preserved as inbox keys
+        assert set(pool.seen) == set(ids)
+
+    asyncio.run(run())

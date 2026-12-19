@@ -41,6 +41,8 @@ _COUNTER_HELP = {
     # Consumer событий Go-биддера (events_consumer.py): rtb:events -> bid_events/stats_hourly.
     "rtb_events_consumed_total": "Bid/loss events consumed from the Go bidder Redis stream.",
     "rtb_events_consumer_errors_total": "Consumer iterations that failed (Redis/PG error, retried with backoff).",
+    "rtb_events_dead_total": "Poison events moved to rtb:events:dead (F-14). Any growth = data errors in events or a bug; replay with backend/ops/replay_dead_events.py after the fix.",
+    "rtb_events_db_unavailable_total": "Consumer iterations interrupted because Postgres was unavailable (F-14): events stay pending, deliveries are not counted.",
     "rtb_events_claimed_total": "Stale pending events taken over from other consumers via XAUTOCLAIM (E-03).",
     "rtb_test_wins_total": "Win notices for OpenRTB test=1 bids (recorded, not billed).",
     "ord_export_failures_total": "Monthly ORD stats exports that ended with status=failed.",
@@ -122,6 +124,7 @@ _GAUGE_HELP = {
     # Consumer событий Go-биддера (E-03). Стрим ограничен MAXLEN ~200k на стороне
     # Go: lag, приближающийся к длине стрима, означает скорую потерю событий.
     "rtb_events_stream_length": "Entries currently in the rtb:events Redis stream (XLEN).",
+    "rtb_events_dead_length": "Entries in the rtb:events:dead stream (XLEN). Non-zero = events awaiting manual replay.",
     "rtb_events_pending": "Delivered-but-unacked entries in the backend consumer group (PEL size).",
     "rtb_events_lag": "Entries in rtb:events not yet delivered to the backend group (XINFO GROUPS lag).",
     # R-07: очередь выигрышей, ждущих burl. Обновляется GET /cron/sweep-burl.
