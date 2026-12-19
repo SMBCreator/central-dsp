@@ -44,8 +44,9 @@ services:
     environment: &caddy_env
       DOMAIN: http://ci-stand.local
       ACME_EMAIL: ci-stand@example.invalid
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
     ports:
       - "127.0.0.1:18080:80"
     depends_on: &caddy_deps
@@ -68,8 +69,9 @@ services:
   caddy-ctl-nostrip:
     image: caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
     environment: *caddy_env
-    volumes:
-      - ${STAND_CADDY_DIR:-./ops/tests/caddy-generated}/Caddyfile.nostrip:/etc/caddy/Caddyfile:ro
+    configs:
+      - source: caddyfile_nostrip
+        target: /etc/caddy/Caddyfile
     ports:
       - "127.0.0.1:18081:80"
     depends_on: *caddy_deps
@@ -79,14 +81,24 @@ services:
   caddy-ctl-nolog:
     image: caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
     environment: *caddy_env
-    volumes:
-      - ${STAND_CADDY_DIR:-./ops/tests/caddy-generated}/Caddyfile.nolog:/etc/caddy/Caddyfile:ro
+    configs:
+      - source: caddyfile_nolog
+        target: /etc/caddy/Caddyfile
     ports:
       - "127.0.0.1:18082:80"
     depends_on: *caddy_deps
     healthcheck: *caddy_health
     networks:
       - centraldsp
+
+# configs, а не bind-mount: ENV-01 запрещает монтировать код из checkout (файл копируется в контейнер).
+configs:
+  caddyfile:
+    file: ./Caddyfile
+  caddyfile_nostrip:
+    file: ${STAND_CADDY_DIR:-./ops/tests/caddy-generated}/Caddyfile.nostrip
+  caddyfile_nolog:
+    file: ${STAND_CADDY_DIR:-./ops/tests/caddy-generated}/Caddyfile.nolog
 
 networks:
   centraldsp:
