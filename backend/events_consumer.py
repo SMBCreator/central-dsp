@@ -70,8 +70,29 @@ _DB_DOWN_NAMES = frozenset({
     "OperationalError", "InterfaceError", "PostgresConnectionError", "ConnectionDoesNotExistError",
     "ConnectionFailureError", "CannotConnectNowError", "TooManyConnectionsError",
     "AdminShutdownError", "CrashShutdownError", "ClientCannotConnectError",
-    "QueryCanceledError", "InterfaceWarning",
+    "InterfaceWarning",
 })
+# F-18: QueryCanceledError (statement_timeout) здесь НЕТ: SELECT 1 при нём проходит, это медленный
+# запрос, а не недоступная БД. Он идёт обычной неудачной доставкой (times_delivered растёт, после
+# MAX_DELIVERIES событие уходит в dead-stream).
+
+# F-17: эпизоды недоступности БД по stream id (в памяти процесса). Каждый такой эпизод — одно
+# чтение pending (times_delivered +1) без вины события; вычитаем их в _poisoned_ids. Перезапуск
+# процесса обнуляет счётчик: событие, пережившее рестарт, снова получает полный запас MAX_DELIVERIES.
+_db_episodes: dict[str, int] = {}
+_DB_EPISODES_CAP = 100_000
+
+
+def _note_db_episode(ids: list[str]) -> None:
+    if len(_db_episodes) + len(ids) > _DB_EPISODES_CAP:
+        _db_episodes.clear()   # защита памяти; худший случай — прежнее поведение F-14
+    for i in ids:
+        _db_episodes[i] = _db_episodes.get(i, 0) + 1
+
+
+def _forget_episodes(ids) -> None:
+    for i in ids:
+        _db_episodes.pop(i, None)
 # SQLSTATE: 08 connection exception, 57P01-03 shutdown/cannot connect, 53300 too many connections.
 _DB_DOWN_SQLSTATE_PREFIXES = ("08", "57P0", "53300")
 
@@ -340,7 +361,8 @@ async def _poisoned_ids(redis, ids: list[str]) -> set[str]:
         return set()
     bad: set[str] = set()
     for p in pend:
-        if int(p.get("times_delivered", 0)) >= MAX_DELIVERIES:
+        own = int(p.get("times_delivered", 0)) - _db_episodes.get(p["message_id"], 0)
+        if own >= MAX_DELIVERIES:
             bad.add(p["message_id"])
     return bad
 
@@ -354,6 +376,7 @@ async def _handle_entries(redis, pool, entries, *, poison_check: bool) -> tuple[
         bad = await _poisoned_ids(redis, [e[0] for e in entries])
         if bad:
             await _quarantine(redis, [e for e in entries if e[0] in bad])
+            _forget_episodes(bad)
             entries = [e for e in entries if e[0] not in bad]
             if not entries:
                 return 0, None
@@ -364,9 +387,11 @@ async def _handle_entries(redis, pool, entries, *, poison_check: bool) -> tuple[
         raise
     except Exception as e:
         if is_db_unavailable(e):
+            _note_db_episode(ids)
             raise DBUnavailable(str(e)) from e
         raise
     await redis.xack(STREAM, GROUP, *ids)
+    _forget_episodes(ids)
     return len(ids), ids[-1]
 
 
