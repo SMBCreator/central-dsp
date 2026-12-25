@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -148,25 +149,55 @@ def can_bid(st: Stand) -> bool:
         return False
 
 
-def diagnose_no_bid(st: Stand, limit: int = 600) -> list[Result]:
-    """Если партнёр A получает 204 (открытая F-15), это отдельный FAIL с причинами; затем ждём восстановления."""
+def campaign_state(st: Stand) -> dict:
+    """Что видят БД и фид про кампанию стенда: статусы креативов и число её кандидатов в фиде."""
+    statuses = {r["status"]: r["n"] for r in st.q(
+        "SELECT status, count(*) AS n FROM creatives WHERE campaign_id = $1 GROUP BY 1", st.campaign_id)}
+    code, body, _ = http("GET", f"{st.a.backend[0]}/rtb-feed/campaigns",
+                         headers={"Authorization": f"Bearer {os.environ['RTB_API_TOKEN']}"})
+    data = json.loads(body) if code == 200 else []
+    items = data if isinstance(data, list) else next((v for v in data.values() if isinstance(v, list)), [])
+    return {"creatives": statuses, "feed_code": code, "feed_total": len(items),
+            "feed_of_campaign": sum(str(st.campaign_id) in json.dumps(c) for c in items)}
+
+
+def no_bid_finding(st: Stand, why: str, limit: int) -> list[Result]:
+    """204 без объяснения (открытая F-15): отдельный FAIL с причинами отказа и временем восстановления."""
     before = bidder_counters(st)
-    if can_bid(st) and can_bid(st):
-        return []
     started = time.time()
     for _ in range(5):
         can_bid(st)
     delta = [{k: v - b.get(k, 0) for k, v in a.items() if v != b.get(k, 0)} for a, b in zip(bidder_counters(st), before)]
-    keys = {k: st.r.get(k) for pattern in ("res:*", "avail:*") for k in st.r.scan_iter(pattern, count=500)
-            if st.r.type(k) == "string"}
-    queues = {k: st.r.zcard(k) for k in ("pending:bids", "pending:burl")}
     recovered = wait_for(lambda: can_bid(st), limit, 15)
     waited = round(time.time() - started)
-    return [Result("F-15", FAIL,
-                   f"{STAND_NOTE}: bidder отвечает 204 после STA-02 (SIGKILL backend); "
+    return [Result("F-15", FAIL, f"{STAND_NOTE}: 204 {why}; "
                    + (f"200 вернулся через {waited} с" if recovered else f"200 не вернулся за {waited} с")
-                   + f"; прирост счётчиков реплик {delta}; очереди {queues}",
-                   ev(delta=delta, redis=keys, queues=queues, recovered=recovered, waited_s=waited))]
+                   + f"; прирост счётчиков реплик {delta}",
+                   ev(delta=delta, state=campaign_state(st), recovered=recovered, waited_s=waited))]
+
+
+def ensure_stand_bids(st: Stand) -> list[Result]:
+    """Предусловие денежной проверки: кампания засева торгуется.
+
+    E2E архивирует креатив засева и свои креативы. Пока backend недоступен (STA-05/02), bidder торгует
+    по старому снимку, а после refresh у кампании нет креатива: 204 (так выглядела F-15). Здесь это
+    проверяется, а не предполагается: креатива и кандидата в фиде нет -> возврат креатива засева обязан
+    вернуть ставку не позже тикера фида (30 с + 5 с). Иначе, или если креатив есть, а ставки нет, - FAIL F-15.
+    """
+    if can_bid(st) and can_bid(st):
+        return []
+    state = campaign_state(st)
+    if state["creatives"].get("approved") or state["feed_code"] != 200 or state["feed_of_campaign"]:
+        return no_bid_finding(st, f"при активном креативе или кандидате в фиде ({state})", 600)
+    st.q("UPDATE creatives SET status = 'approved' WHERE id = $1", uuid.UUID(st.stand["creative_id"]))
+    started = time.time()
+    if not wait_for(lambda: can_bid(st), 35, 3):
+        return no_bid_finding(st, f"и после возврата креатива засева ({state})", 600)
+    return [Result("F-15-CAUSE", PASS,
+                   f"{STAND_NOTE}: 204 объяснён: у кампании засева не было активного креатива (статусы {state['creatives']}, "
+                   f"кандидатов кампании в фиде {state['feed_of_campaign']} из {state['feed_total']}); после возврата креатива "
+                   f"засева ставка через {time.time() - started:.0f} с",
+                   ev(state=state, seconds=round(time.time() - started, 1)))]
 
 
 def late_burl(st: Stand) -> list[Result]:
@@ -176,8 +207,8 @@ def late_burl(st: Stand) -> list[Result]:
     if not wait_drain(st) or not wait_for(lambda: others_due() == 0, 30):
         return [Result("MON-13", NOT_TESTED, "чужие резервы истекают в окне сценария: дельта неточна")]
 
-    finding = diagnose_no_bid(st)
-    if finding and not can_bid(st):
+    finding = ensure_stand_bids(st)
+    if not can_bid(st):
         return finding + [Result("MON-13", NOT_TESTED, "bidder так и не вернул ставку (F-15)")]
 
     res0 = st.reserved()
