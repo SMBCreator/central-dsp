@@ -617,7 +617,7 @@ class ZapVerdictTests(unittest.TestCase):
         self.assertEqual(result["counts"]["Low"], 1)
 
     def test_only_allowed_medium_passes(self):
-        urls = (self.PAGE, "http://ci-stand.local:18080/", "http://ci-stand.local:18080/rtb-test")
+        urls = (self.PAGE, "http://ci-stand.local:18080/", "http://ci-stand.local:18080/rtb-test", "http://ci-stand.local:18080/api")
         result = self.run_eval(risk="2", rule="10038", urls=urls)
         self.assertEqual(result["status"], "PASS", result["problems"])
         self.assertTrue(result["alerts"][0]["allowed"])
@@ -626,6 +626,7 @@ class ZapVerdictTests(unittest.TestCase):
         for name, kwargs in {
             "new_rule": {"rule": "10202", "urls": (self.PAGE,)},
             "allowed_rule_on_api": {"rule": "10038", "urls": (self.PAGE, "http://ci-stand.local:18080/api/users")},
+            "allowed_rule_on_api_root": {"rule": "10038", "urls": ("http://ci-stand.local:18080/api/",)},
             "allowed_rule_other_host": {"rule": "10038", "urls": ("http://evil.example/",)},
             "no_instances": {"rule": "10038", "urls": ()},
         }.items():

@@ -96,3 +96,4 @@ CI на последнем PR (#21): все job зелёные, кроме `secu
 
 - `test/acc10-zap-baseline` (PR #48, от `0b64306`): workflow `zap-baseline.yml` отдельно от Stand, ZAP run 51781107053 зелёный, ACC-10 ⬜ -> 🟡. High 0; Medium/Low в F-23 (не исправлялись). Открытый вопрос владельцу: считать ли Medium как FAIL.
 - 2026-12-25, решение владельца по ZAP: Medium вне `ops/testing/zap/allowed_findings.txt` = FAIL; CSP (F-23) в списке и остаётся открытой. #48 обновлён merge `7d38628`. Порядок слияния: #48, затем #49.
+- 2026-12-25, ZAP run 51788596262 на `46e1afb` красный: после снятия лимитов виден Medium 10038 на `/api` (страница 404 frontend, та же F-23). Шаблон в allowlist расширен ровно на `/api`; `/api/...` по-прежнему FAIL.
