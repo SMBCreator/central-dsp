@@ -3,7 +3,8 @@
 
 Критерий плана: «ZAP baseline без FAIL; маршруты с побочными эффектами исключены».
 zap-baseline.py по умолчанию не назначает FAIL ни одному правилу, поэтому порог здесь строже
-умолчания: любой алерт High = FAIL. Medium/Low/Informational считаются и перечисляются.
+умолчания: любой алерт High = FAIL; любой Medium вне allowed_findings.txt = FAIL.
+Low и Informational считаются и перечисляются.
 """
 from __future__ import annotations
 
@@ -19,6 +20,17 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 def load_patterns(path: Path) -> list[str]:
     return [l.strip() for l in path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")]
+
+
+def load_allowed(path: Path) -> list[tuple[str, str]]:
+    """Строки «правило :: шаблон URL :: причина :: находка» -> (правило, шаблон)."""
+    out = []
+    for line in load_patterns(path):
+        parts = [x.strip() for x in line.split(" :: ")]
+        if len(parts) != 4 or not all(parts) or not parts[3].startswith("F-"):
+            raise ValueError(f"allowed: нужны правило, URL, причина и находка F-N: {line}")
+        out.append((parts[0], parts[1]))
+    return out
 
 
 def read_requests(path: Path) -> list[tuple[str, str, int]]:
@@ -42,12 +54,18 @@ def alerts_of(report: dict) -> list[dict]:
                 "level": LEVELS[str(a.get("riskcode"))],
                 "name": a.get("name") or a.get("alert"),
                 "count": len(a.get("instances", [])),
-                "urls": [i.get("uri") for i in a.get("instances", [])][:3],
+                "urls": [i.get("uri") or "" for i in a.get("instances", [])],
             })
     return found
 
 
-def evaluate(report, marker, requests, patterns, zap_exit: int, require_ok: list[str]) -> dict:
+def uncovered_urls(alert: dict, allowed: list[tuple[str, str]]) -> list[str]:
+    rules = [rx for rule, rx in allowed if rule == alert["rule"]]
+    urls = alert["urls"] or [""]
+    return [u for u in urls if not any(re.fullmatch(rx, u) for rx in rules)]
+
+
+def evaluate(report, marker, requests, patterns, zap_exit: int, require_ok: list[str], allowed=()) -> dict:
     problems = []
     alerts = alerts_of(report or {})
     counts = {level: sum(1 for a in alerts if a["level"] == level) for level in LEVELS.values()}
@@ -57,11 +75,21 @@ def evaluate(report, marker, requests, patterns, zap_exit: int, require_ok: list
         problems.append(f"zap-baseline завершился с кодом {zap_exit} (1 = FAIL, 3 = ошибка)")
     if counts["High"]:
         problems.append(f"алерты High: {counts['High']}")
+    for alert in alerts:
+        if alert["level"] != "Medium":
+            continue
+        outside = uncovered_urls(alert, list(allowed))
+        if outside:
+            problems.append(f"Medium не из списка: [{alert['rule']}] {alert['name']}: {outside[:3]}")
+        else:
+            alert["allowed"] = True
     if not marker:
         problems.append("hook не отработал: нет hook.json")
     else:
         if marker.get("excluded") != patterns:
             problems.append("hook применил не тот список исключений")
+        if marker.get("max_alerts_per_rule") != 0:
+            problems.append("не снят лимит алертов на правило: часть URL может не попасть в отчёт")
         if str(marker.get("post_form")).lower() != "false":
             problems.append("spider может отправлять формы (post_form)")
         visited = {uri for _, uri, _ in requests}
@@ -96,7 +124,10 @@ def main(argv=None) -> int:
     p.add_argument("--wrk", type=Path, required=True, help="каталог с report.json и hook.json")
     p.add_argument("--access-log", type=Path, required=True)
     p.add_argument("--excluded", type=Path, required=True)
+    p.add_argument("--allowed", type=Path, required=True)
     p.add_argument("--zap-exit", type=int, required=True)
+    p.add_argument("--min-urls", action="append", default=[], metavar="RULE:N",
+                   help="контроль: правило обязано перечислить не меньше N URL (лимиты ZAP сняты)")
     p.add_argument("--require-ok", action="append", default=[])
     p.add_argument("--expect-fail-rule", action="append", default=[],
                    help="негативный контроль: вердикт обязан быть FAIL с этими правилами High")
@@ -106,15 +137,23 @@ def main(argv=None) -> int:
 
     requests = read_requests(a.access_log)
     result = evaluate(_json_or_none(a.wrk / "report.json"), _json_or_none(a.wrk / "hook.json"),
-                      requests, load_patterns(a.excluded), a.zap_exit, a.require_ok)
+                      requests, load_patterns(a.excluded), a.zap_exit, a.require_ok, load_allowed(a.allowed))
     ok = result["status"] == "PASS"
     if a.expect_fail_rule:
         high = {x["rule"] for x in result["alerts"] if x["level"] == "High"}
         missing = [r for r in a.expect_fail_rule if r not in high]
         visited = {u for _, u, _ in requests}
         missing += [v for v in a.must_visit if v not in visited]
+        for spec in a.min_urls:
+            rule, _, need = spec.partition(":")
+            got = max((len(set(x["urls"])) for x in result["alerts"] if x["rule"] == rule), default=0)
+            if got < int(need):
+                missing.append(f"{rule}: URL в отчёте {got} < {need}")
+        # Новый (не разрешённый) Medium на настоящем ZAP обязан сам по себе давать FAIL.
+        if not any(x.startswith("Medium не из списка") for x in result["problems"]):
+            missing.append("Medium не из списка не обнаружен")
         # Единственная допустимая причина FAIL контроля - заложенные High: исключения и методы соблюдены.
-        other = [x for x in result["problems"] if not x.startswith(("алерты High", "zap-baseline завершился с кодом 1"))]
+        other = [x for x in result["problems"] if not x.startswith(("алерты High", "Medium не из списка", "zap-baseline завершился с кодом 1"))]
         ok = result["status"] == "FAIL" and not missing and not other
         result["control"] = {"ok": ok, "missing": missing, "unexpected_problems": other}
 
@@ -125,7 +164,8 @@ def main(argv=None) -> int:
     for problem in result["problems"]:
         print(f"- {problem}")
     for x in sorted(result["alerts"], key=lambda x: list(LEVELS.values()).index(x["level"])):
-        print(f"- {x['level']} [{x['rule']}] {x['name']} ({x['count']}): {x['urls'][0] if x['urls'] else '-'}")
+        note = " (допущено по allowed_findings.txt, находка открыта)" if x.get("allowed") else ""
+        print(f"- {x['level']} [{x['rule']}] {x['name']} ({x['count']}): {x['urls'][0] if x['urls'] else '-'}{note}")
     return 0 if ok else 1
 
 

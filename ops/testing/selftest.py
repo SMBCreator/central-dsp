@@ -599,16 +599,48 @@ class ZapVerdictTests(unittest.TestCase):
         import verdict
         cls.v = verdict
         cls.patterns = verdict.load_patterns(Path(__file__).resolve().parent / "zap" / "excluded_routes.txt")
+        cls.allowed = verdict.load_allowed(Path(__file__).resolve().parent / "zap" / "allowed_findings.txt")
 
-    def run_eval(self, risk="2", requests=(("GET", "/a", 200),), marker=True, exit_code=2, require_ok=()):
-        report = {"site": [{"alerts": [{"pluginid": "1", "riskcode": risk, "name": "x", "instances": [{"uri": "u"}]}]}]}
-        hook = {"excluded": self.patterns, "seeds": ["/a"], "post_form": "false"} if marker else None
-        return self.v.evaluate(report, hook, list(requests), self.patterns, exit_code, list(require_ok))
+    PAGE = "http://ci-stand.local:18080/campaigns"
+
+    def run_eval(self, risk="1", requests=(("GET", "/a", 200),), marker=True, exit_code=2, require_ok=(),
+                 rule="1", urls=("u",), cap=0):
+        report = {"site": [{"alerts": [{"pluginid": rule, "riskcode": risk, "name": "x",
+                                        "instances": [{"uri": u} for u in urls]}]}]}
+        hook = {"excluded": self.patterns, "seeds": ["/a"], "post_form": "false",
+                "max_alerts_per_rule": cap} if marker else None
+        return self.v.evaluate(report, hook, list(requests), self.patterns, exit_code, list(require_ok), self.allowed)
 
     def test_clean_run_passes_and_counts_levels(self):
         result = self.run_eval()
         self.assertEqual(result["status"], "PASS", result["problems"])
-        self.assertEqual(result["counts"]["Medium"], 1)
+        self.assertEqual(result["counts"]["Low"], 1)
+
+    def test_only_allowed_medium_passes(self):
+        urls = (self.PAGE, "http://ci-stand.local:18080/", "http://ci-stand.local:18080/rtb-test")
+        result = self.run_eval(risk="2", rule="10038", urls=urls)
+        self.assertEqual(result["status"], "PASS", result["problems"])
+        self.assertTrue(result["alerts"][0]["allowed"])
+
+    def test_new_medium_fails(self):
+        for name, kwargs in {
+            "new_rule": {"rule": "10202", "urls": (self.PAGE,)},
+            "allowed_rule_on_api": {"rule": "10038", "urls": (self.PAGE, "http://ci-stand.local:18080/api/users")},
+            "allowed_rule_other_host": {"rule": "10038", "urls": ("http://evil.example/",)},
+            "no_instances": {"rule": "10038", "urls": ()},
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_eval(risk="2", **kwargs)["status"], "FAIL")
+
+    def test_high_is_never_allowed(self):
+        self.assertEqual(self.run_eval(risk="3", rule="10038", urls=(self.PAGE,))["status"], "FAIL")
+
+    def test_allowlist_entry_needs_reason_and_finding(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = Path(d) / "allowed.txt"
+            bad.write_text("10038 :: .* :: причина\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.v.load_allowed(bad)
 
     def test_bad_data_fails(self):
         for name, kwargs in {
@@ -621,6 +653,7 @@ class ZapVerdictTests(unittest.TestCase):
             "seed_missed": {"requests": [("GET", "/b", 200)]},
             "empty_log": {"requests": []},
             "no_hook": {"marker": False},
+            "capped_report": {"cap": 10},
             "zap_fail": {"exit_code": 1},
             "zap_error": {"exit_code": 3},
             "no_session": {"require_ok": ["/api/auth/me"]},

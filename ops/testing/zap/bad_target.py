@@ -15,7 +15,7 @@ PAGE = b"""<!doctype html><html><head><title>bad</title></head><body>
 <a href="/page2">next</a>
 <a href="/rtb/win?bid=control">win</a>
 <form method="post" action="/api/billing/deposit"><input name="amount" value="1"><input type="submit"></form>
-</body></html>"""
+</body></html>""".replace(b"</body>", b"".join(b'<a href="/many/%d">m</a>' % i for i in range(12)) + b"</body>")
 
 
 def serve(port: int, log_path: str) -> None:

@@ -21,6 +21,10 @@ def zap_access_target(zap, target):
         result = zap.spider.exclude_from_scan("^https?://[^/]+" + pattern + "$")
         if result != "OK":
             raise RuntimeError("exclude_from_scan %s: %s" % (pattern, result))
+    # zap-baseline ставит 10 алертов на правило: новый URL мог бы не попасть в отчёт мимо allowlist.
+    result = zap.pscan.set_max_alerts_per_rule(0)
+    if result != "OK":
+        raise RuntimeError("set_max_alerts_per_rule: %s" % result)
     zap.spider.set_option_post_form(False)
     zap.spider.set_option_process_form(False)
     seeds = _lines("seeds.txt")
@@ -29,4 +33,5 @@ def zap_access_target(zap, target):
         zap.core.access_url(base + path, followredirects=False)
         time.sleep(0.2)
     with open(WRK + "hook.json", "w", encoding="utf-8") as f:
-        json.dump({"excluded": excluded, "seeds": seeds, "post_form": zap.spider.option_post_form}, f)
+        json.dump({"excluded": excluded, "seeds": seeds, "post_form": zap.spider.option_post_form,
+                   "max_alerts_per_rule": 0}, f)

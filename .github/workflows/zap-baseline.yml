@@ -41,7 +41,7 @@ jobs:
           test ! -e .env || { echo "::error::.env must not exist on the stand"; exit 1; }
           mkdir -p /tmp/zap-reports /tmp/stand-private
           chmod 700 /tmp/stand-private
-          cp ops/testing/zap/excluded_routes.txt /tmp/zap-reports/
+          cp ops/testing/zap/excluded_routes.txt ops/testing/zap/allowed_findings.txt /tmp/zap-reports/
       - name: "Selftest набора проверок (включая вердикт ZAP на плохих данных)"
         run: |
           pip install --require-hashes --no-deps --only-binary=:all: -r backend/requirements.lock
@@ -60,13 +60,13 @@ jobs:
           echo / > "$wrk/seeds.txt"
           code=0
           docker run --rm --network host -v "$wrk:/zap/wrk:rw" "$ZAP_IMAGE" \
-            zap-baseline.py -t http://127.0.0.1:18999 -J report.json -r report.html --hook=/zap/wrk/hook.py -z "-silent" || code=$?
+            zap-baseline.py -t http://127.0.0.1:18999 -J report.json -r report.html --hook=/zap/wrk/hook.py -z "-silent -config alert.systemicLimit=0" || code=$?
           kill "$server"
           cp "$wrk/report.json" /tmp/zap-reports/control.json || true
           cp "$wrk/report.html" /tmp/zap-reports/control.html || true
           python ops/testing/zap/verdict.py --title "Негативный контроль" --wrk "$wrk" \
             --access-log /tmp/zap-reports/control-access.log --excluded ops/testing/zap/excluded_routes.txt \
-            --zap-exit "$code" --expect-fail-rule 10062 --must-visit /page2 \
+            --allowed ops/testing/zap/allowed_findings.txt --zap-exit "$code" --expect-fail-rule 10062 --must-visit /page2 --min-urls 10038:12 \
             --json-out /tmp/zap-reports/control-verdict.json | tee -a "$GITHUB_STEP_SUMMARY"
       - name: "Стенд: сборка и запуск из исходников (loopback)"
         id: up
@@ -89,7 +89,7 @@ jobs:
             wrk="$(mktemp -d)"; chmod 777 "$wrk"
             cp ops/testing/zap/hook.py ops/testing/zap/excluded_routes.txt "$wrk/"
             grep -v '^#' "ops/testing/zap/seeds_$mode.txt" | sed "s/__CAMPAIGN_ID__/$campaign/g" > "$wrk/seeds.txt"
-            opts="-silent"
+            opts="-silent -config alert.systemicLimit=0"
             extra=()
             if [ "$mode" = auth ]; then
               opts="$opts -config replacer.full_list(0).description=auth -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Cookie -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=cdsp_session=$session"
@@ -107,7 +107,7 @@ jobs:
             cp "$wrk/report.html" "/tmp/zap-reports/$mode.html" || true
             python ops/testing/zap/verdict.py --title "Стенд, $mode" --wrk "$wrk" \
               --access-log "/tmp/zap-reports/$mode-access.log" --excluded ops/testing/zap/excluded_routes.txt \
-              --zap-exit "$code" "${extra[@]}" \
+              --allowed ops/testing/zap/allowed_findings.txt --zap-exit "$code" "${extra[@]}" \
               --json-out "/tmp/zap-reports/$mode-verdict.json" | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
           done
           if grep -rlF "$session" /tmp/zap-reports; then
@@ -119,6 +119,7 @@ jobs:
         if: always()
         run: |
           { echo; echo '#### Исключённые маршруты'; echo '```'; grep -v '^#' ops/testing/zap/excluded_routes.txt; echo '```'
+            echo '#### Допустимые Medium (открытые находки)'; echo '```'; grep -v '^#' ops/testing/zap/allowed_findings.txt; echo '```'
             echo "Пройденное здесь = 🟡 (стенд Actions, не целевой)."; } >> "$GITHUB_STEP_SUMMARY"
       - name: "Upload reports"
         if: always()
