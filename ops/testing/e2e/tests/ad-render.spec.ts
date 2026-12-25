@@ -53,9 +53,13 @@ async function newCreative(opts: Opts) {
 
 async function render(context: import('@playwright/test').BrowserContext, adm: string) {
   const net = await wireNetwork(context, adm)
+  // Подписка до загрузки страницы: adm сам шлёт маячок через 1 с видимости, и тест не должен заканчиваться, пока запрос в полёте (F-21, F-22).
+  const viewStatus = context
+    .waitForEvent('response', (r) => new URL(r.url()).pathname === '/api/rtb/view')
+    .then((r) => r.status(), () => 0)
   const page = await context.newPage()
   await page.goto(`https://${SSP_HOST}/page`)
-  return { page, ...net }
+  return { page, viewStatus, ...net }
 }
 
 async function clickThrough(page: import('@playwright/test').Page, marker: string, blocked: string[], adm: string, backendLog: string[]) {
@@ -74,9 +78,7 @@ async function clickThrough(page: import('@playwright/test').Page, marker: strin
 test('CRE-04: баннер отображается в браузере, клик ведёт на landing', async ({ context }, testInfo) => {
   const { cr, file, marker } = await newCreative({})
   const { bid } = (await bidWith(stand, marker))!
-  // Подписка до загрузки страницы: adm сам шлёт маячок через 1 с видимости, и тест не должен заканчиваться, пока запрос в полёте (F-21).
-  const viewBeacon = context.waitForEvent('response', (r) => new URL(r.url()).pathname === '/api/rtb/view')
-  const { page, blocked, backendLog } = await render(context, bid.adm)
+  const { page, blocked, backendLog, viewStatus } = await render(context, bid.adm)
 
   const img = page.locator(`img[src*="${marker}"]`)
   await expect(img).toBeVisible()
@@ -84,7 +86,7 @@ test('CRE-04: баннер отображается в браузере, кли�
   expect(size, 'картинка реально декодирована браузером').toEqual({ w: 300, h: 250, ok: true })
   expect(file.width).toBe(300)
   await testInfo.attach('banner', { body: await page.screenshot(), contentType: 'image/png' })
-  expect((await viewBeacon).status(), 'маячок viewability /api/rtb/view должен получить 200').toBe(200)
+  expect(await viewStatus, 'маячок viewability /api/rtb/view должен получить 200').toBe(200)
 
   const popup = await clickThrough(page, marker, blocked, bid.adm, backendLog)
   const landing = new URL(popup.url())
@@ -99,7 +101,7 @@ test('MAC-06: пиксели показа и клика вызываются в 
   const clk = `https://${PIXEL_HOST}/clk?cr=\${CDSP_CREATIVE_ID}&camp=\${CDSP_CAMPAIGN_ID}`
   const { cr, marker } = await newCreative({ imp_tracker_url: imp, click_tracker_url: clk })
   const { bid } = (await bidWith(stand, marker))!
-  const { page, hits, blocked, backendLog } = await render(context, bid.adm)
+  const { page, hits, blocked, backendLog, viewStatus } = await render(context, bid.adm)
 
   await expect.poll(() => hits.find((h) => h.path === '/imp'), { message: 'пиксель показа не вызван' }).toBeTruthy()
   const impHit = hits.find((h) => h.path === '/imp')!
@@ -109,6 +111,7 @@ test('MAC-06: пиксели показа и клика вызываются в 
   expect(impHit.params.toString()).not.toContain('CDSP_')
 
   expect(hits.find((h) => h.path === '/clk'), 'пиксель клика не должен сработать до клика').toBeUndefined()
+  expect(await viewStatus, 'маячок viewability /api/rtb/view должен получить 200').toBe(200)
   await clickThrough(page, marker, blocked, bid.adm, backendLog)
   await expect.poll(() => hits.find((h) => h.path === '/clk'), { message: 'пиксель клика не вызван' }).toBeTruthy()
   const clkHit = hits.find((h) => h.path === '/clk')!
@@ -129,8 +132,9 @@ test('MAC-12: UTM-разметка попадает в итоговую ссыл
   const click = `https://${LANDING_HOST}/promo?utm_source=cdsp&utm_medium=cpm&utm_campaign=\${CDSP_CAMPAIGN_ID}&utm_content=\${CDSP_CREATIVE_ID}&utm_term=a%20b%26c&${macroQuery}`
   const { cr, marker } = await newCreative({ click_url: click })
   const { bid } = (await bidWith(stand, marker))!
-  const { page, blocked, backendLog } = await render(context, bid.adm)
+  const { page, blocked, backendLog, viewStatus } = await render(context, bid.adm)
 
+  expect(await viewStatus, 'маячок viewability /api/rtb/view должен получить 200').toBe(200)
   const popup = await clickThrough(page, marker, blocked, bid.adm, backendLog)
   const u = new URL(popup.url())
   await testInfo.attach('final-url', { body: u.href, contentType: 'text/plain' })
