@@ -249,6 +249,19 @@ jobs:
             --backend http://127.0.0.1:18000 \
             --admin-email "stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" --admin-password 'Stand-Seed-Pass-2026!' \
             --run-id "${STAND_RUN_ID}s" --only sta08 --only sta02 --json-out /tmp/stand-reports/stats.json
+      - name: "Раздел M: SCH-02 (2 реплики scheduler), поздний burl через scheduler (stand_scheduler.py)"
+        # Последний из сценариев: меняет число реплик scheduler и останавливает его.
+        if: always() && steps.seed.outcome == 'success'
+        run: |
+          set -a; . ops/tests/stand.env; set +a
+          CENTRALDSP_TEST_MODE=1 CDSP_STAND_TEST0=1 python ops/testing/stand_scheduler.py \
+            --stand-file /tmp/stand-private/stand.json \
+            --dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:15432/${POSTGRES_DB}" \
+            --redis redis://127.0.0.1:16379/0 \
+            --bidder http://127.0.0.1:18090 --bidder http://127.0.0.1:18091 \
+            --backend http://127.0.0.1:18000 \
+            --proxy http://127.0.0.1:18080 --proxy-host ci-stand.local \
+            --run-id "${STAND_RUN_ID}m" --json-out /tmp/stand-reports/scheduler.json
       - name: "Диагностика стека"
         if: always() && steps.up.outcome != 'skipped'
         run: |
@@ -274,7 +287,7 @@ jobs:
           {
             echo "### Stand: compose, 2 реплики bidder-go"
             echo
-            for f in env ssp10-revoke targeting events stats stats-sta05 acc09-secrets caddy; do
+            for f in env ssp10-revoke targeting events stats stats-sta05 acc09-secrets caddy scheduler; do
               test -f /tmp/stand-reports/$f.json || continue
               python - "$f" <<'PY'
           import json, sys

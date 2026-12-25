@@ -92,9 +92,15 @@ CI на последнем PR (#21): все job зелёные, кроме `secu
 | F-15: SIGKILL backend под реальной нагрузкой | В Actions 204 не воспроизведён (#43), причина не установлена | На изолированном сервере под потоком ставок `docker kill -s KILL` контейнера backend, затем `docker compose up -d backend`; 10 минут раз в 10 с снимать ответы bidder, `/metrics` (no-bid по причинам) и `/rtb-feed/campaigns` | Ставки 200 возвращаются на всех репликах не позже ~30 с после готовности backend |
 | F-17: флаппинг настоящего PostgreSQL | Проверено только юнит-тестами | Под потоком событий остановить и запустить PostgreSQL не менее 6 раз подряд | Все события в `bid_events`, `rtb:events:dead` не растёт |
 | F-18: `statement_timeout` | Проверено только юнит-тестами | На изолированной БД задать малый `statement_timeout` для роли backend и заблокировать запись в `bid_events` дольше него | Попытка считается обычной неудачной доставкой (`rtb_events_db_unavailable_total` не растёт); после снятия блокировки и replay события в БД |
+| SCH-07: алерт доходит до человека | Нужен человек и настоящий канал (SMTP, адрес получателя) | В `.env` заданы `ALERT_WEBHOOK_SECRET` и `SMTP_*`, в настройках - адрес получателя; `docker compose --profile monitoring up -d`; затем `docker compose exec alertmanager amtool alert add CdspSch07Test severity=critical --annotation=summary="SCH-07" --alertmanager.url=http://localhost:9093`, записать время. Кнопка «тестовое письмо» не годится: она проверяет только SMTP, а не цепочку Alertmanager -> backend | «Тестовый алерт получен в течение 5 минут»: письмо у человека, записаны время отправки и получения |
 
 ### 7.2 ACC-10 (2026-12-25)
 
 - `test/acc10-zap-baseline` (PR #48, слит, tip `2678f6a`): workflow `zap-baseline.yml` отдельно от Stand, ACC-10 ⬜ -> 🟡. Финальный ZAP run 51789709321 на `60511c5`: High 0, Medium 1 (разрешённый, CSP), 45 запросов без сессии и 148 с сессией. Решение владельца принято: любой Medium вне `allowed_findings.txt` = FAIL; F-23 открыта.
 - 2026-12-25, решение владельца по ZAP: Medium вне `ops/testing/zap/allowed_findings.txt` = FAIL; CSP (F-23) в списке и остаётся открытой. #48 обновлён merge `7d38628`. Порядок слияния: #48, затем #49.
 - 2026-12-25, ZAP run 51788596262 на `46e1afb` красный: после снятия лимитов виден Medium 10038 на `/api` (страница 404 frontend, та же F-23). Шаблон в allowlist расширен ровно на `/api`; `/api/...` по-прежнему FAIL.
+
+### 7.3 Раздел M (2026-12-25)
+
+- `test/m-scheduler` (PR #51, от `2678f6a`): SCH-02 и поздний burl на стенде (`ops/testing/stand_scheduler.py`, последний шаг Stand). SCH-07 - в таблице 7.1.
+- F-15: на стенде причина - нет активного креатива у кампании засева после E2E (не сбой bidder); F-24: STA-02/05 держатся на старом снимке фида. Черновик #43 можно закрыть по решению владельца.

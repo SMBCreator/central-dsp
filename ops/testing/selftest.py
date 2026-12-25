@@ -668,5 +668,40 @@ class ZapVerdictTests(unittest.TestCase):
                 self.assertEqual(self.run_eval(requests=[("GET", "/a", 200), ("GET", path, 200)])["status"], "PASS")
 
 
+class SchedulerJudgeTests(unittest.TestCase):
+    """SCH-02 и поздний burl: судьи обязаны падать на двойном запуске и двойных деньгах."""
+
+    def test_single_run(self):
+        from sched_judges import judge_single_run
+        good = {"runs_delta": 1, "executions": 1, "contenders": 2}
+        self.assertEqual(judge_single_run(**good), [])
+        for bad in ({"runs_delta": 2}, {"executions": 2}, {"executions": 0}, {"contenders": 1}):
+            with self.subTest(bad):
+                self.assertTrue(judge_single_run(**{**good, **bad}))
+
+    def test_held_and_expired(self):
+        from sched_judges import judge_expired, judge_held_without_scheduler
+        held = {"still_pending": True, "expired_events": 0, "reserve_held": "0.05", "cost": "0.05"}
+        self.assertEqual(judge_held_without_scheduler(**held), [])
+        for bad in ({"still_pending": False}, {"expired_events": 1}, {"reserve_held": "0"}):
+            with self.subTest(bad):
+                self.assertTrue(judge_held_without_scheduler(**{**held, **bad}))
+        expired = {"pending": False, "expired_events": 1, "spend_n": 0, "reserve_left": "0"}
+        self.assertEqual(judge_expired(**expired), [])
+        for bad in ({"pending": True}, {"expired_events": 0}, {"spend_n": 1}, {"reserve_left": "0.05"}):
+            with self.subTest(bad):
+                self.assertTrue(judge_expired(**{**expired, **bad}))
+
+    def test_late_burl(self):
+        from sched_judges import judge_late_burl
+        good = {"codes": [200, 200], "late": True, "spend_n": 1, "spend": "0.03", "cost": "0.03", "billable_late": 1,
+                "ledger_delta": "0.03", "avail_delta": "-0.03", "reserve_left": "0"}
+        self.assertEqual(judge_late_burl(**good), [])
+        for bad in ({"late": False}, {"spend_n": 2, "spend": "0.06"}, {"spend_n": 0, "spend": "0"}, {"billable_late": 0},
+                    {"ledger_delta": "0.06"}, {"avail_delta": "0"}, {"reserve_left": "-0.05"}, {"codes": [200, 500]}):
+            with self.subTest(bad):
+                self.assertTrue(judge_late_burl(**{**good, **bad}))
+
+
 if __name__ == "__main__":
     unittest.main()
