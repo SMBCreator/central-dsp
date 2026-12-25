@@ -147,6 +147,21 @@ jobs:
           set -a; . ../../tests/stand.env; set +a
           export E2E_ADMIN_EMAIL="stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" E2E_ADMIN_PASSWORD='Stand-Seed-Pass-2026!' E2E_INTERNAL_TOKEN="$RTB_API_TOKEN"
           npx playwright test ad-render.spec.ts
+      - name: "F-21, негативный контроль CRE-04: медленный /api/rtb/view и подменённый статус 500"
+        if: always() && steps.seed.outcome == 'success'
+        working-directory: ops/testing/e2e
+        run: |
+          set -a; . ../../tests/stand.env; set +a
+          export E2E_ADMIN_EMAIL="stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" E2E_ADMIN_PASSWORD='Stand-Seed-Pass-2026!' E2E_INTERNAL_TOKEN="$RTB_API_TOKEN"
+          export E2E_ARTIFACTS=/tmp/stand-reports/e2e-f21-artifacts
+          E2E_JSON_OUT=/tmp/stand-reports/e2e-f21-slow.json E2E_VIEW_DELAY_MS=8000 E2E_LANDING_DELAY_MS=1500 \
+            npx playwright test ad-render.spec.ts -g CRE-04
+          if E2E_JSON_OUT=/tmp/stand-reports/e2e-f21-fault.json E2E_VIEW_STATUS=500 \
+            npx playwright test ad-render.spec.ts -g CRE-04 > /tmp/stand-reports/e2e-f21-fault.log 2>&1; then
+            echo "::error::CRE-04 прошёл при статусе 500 у /api/rtb/view"; exit 1
+          fi
+          cat /tmp/stand-reports/e2e-f21-fault.log
+          grep -q 'маячок viewability' /tmp/stand-reports/e2e-f21-fault.log
       - name: "CRE-03: файл доступен после пересоздания контейнера backend"
         if: always() && steps.seed.outcome == 'success'
         working-directory: ops/testing/e2e
@@ -266,7 +281,7 @@ jobs:
               print(f"- **{r['status']}** `{r['id']}`: {r['detail'][:300]}")
           PY
             done
-            for f in e2e e2e-cre03 e2e-ui; do
+            for f in e2e e2e-f21-slow e2e-cre03 e2e-ui; do
               test -f /tmp/stand-reports/$f.json || continue
               python - "$f" <<'PY'
           import json, sys

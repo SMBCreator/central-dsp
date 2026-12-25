@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { deflateSync } from 'node:zlib'
 import type { BrowserContext } from '@playwright/test'
 
@@ -203,6 +205,20 @@ export type Hit = { host: string; path: string; params: URLSearchParams; at: num
  * Сеть браузера теста: PUBLIC_BASE -> backend на loopback, SSP-страница и внешние хосты — заглушки,
  * всё остальное блокируется (никакого трафика наружу). Возвращает журнал попаданий на хосты-приёмники.
  */
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+// Негативный контроль F-21: медленный прокси перед backend, чтобы запрос маячка оставался в полёте.
+function slowBackend(delayMs: number): Promise<string> {
+  const server = createServer(async (req, res) => {
+    await sleep(delayMs)
+    const upstream = await fetch(BACKEND + req.url)
+    res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'image/gif' })
+    res.end(Buffer.from(await upstream.arrayBuffer()))
+  })
+  server.unref()
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)))
+}
+
 export async function wireNetwork(context: BrowserContext, adm: string) {
   const hits: Hit[] = []
   const blocked: string[] = []
@@ -210,7 +226,15 @@ export async function wireNetwork(context: BrowserContext, adm: string) {
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
     if (url.hostname === PUBLIC_HOST) {
-      const resp = await context.request.fetch(BACKEND + url.pathname + url.search, { maxRedirects: 0, failOnStatusCode: false })
+      let base = BACKEND
+      if (url.pathname === '/api/rtb/view') {
+        // Только негативный контроль CRE-04 (stand.yml): подменённый статус и медленный ответ маячка.
+        const fault = Number(process.env.E2E_VIEW_STATUS || 0)
+        if (fault) return route.fulfill({ status: fault })
+        const delay = Number(process.env.E2E_VIEW_DELAY_MS || 0)
+        if (delay) base = await slowBackend(delay)
+      }
+      const resp = await context.request.fetch(base + url.pathname + url.search, { maxRedirects: 0, failOnStatusCode: false })
       const location = resp.headers()['location']
       backendLog.push(`${resp.status()} ${url.pathname} -> ${location ?? '-'}`)
       if (resp.status() >= 300 && resp.status() < 400 && location) {
@@ -230,6 +254,8 @@ export async function wireNetwork(context: BrowserContext, adm: string) {
         const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64')
         return route.fulfill({ status: 200, contentType: 'image/gif', body: gif })
       }
+      // Держит тест дольше секунды, чтобы маячок viewability гарантированно успел уйти (F-21).
+      await sleep(Number(process.env.E2E_LANDING_DELAY_MS || 0))
       return route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>landing</title><p>landing</p>' })
     }
     if (['127.0.0.1', 'localhost'].includes(url.hostname)) return route.continue()
