@@ -1,0 +1,133 @@
+name: ZAP baseline (ACC-10, local stand only)
+
+# ACC-10: «ZAP baseline без FAIL; маршруты с побочными эффектами исключены».
+# Только эфемерный compose-стенд на loopback раннера; production и внешние хосты не сканируются.
+# Только пассивные правила (zap-baseline.py), без active scan. Отдельно от stand.yml.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/zap-baseline.yml"
+      - "ops/testing/zap/**"
+      - "Caddyfile"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zap-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COMPOSE_PROJECT_NAME: centraldsp-ci-stand-zap-${{ github.run_id }}
+      COMPOSE_FILE: compose.yml:ops/tests/compose.ci-stand.yml
+      COMPOSE_ENV_FILES: ops/tests/stand.env
+      STAND_RUN_ID: zap${{ github.run_id }}
+      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+      ZAP_HOST: ci-stand.local
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: "Guard (изолированный проект, не production)"
+        run: |
+          case "$COMPOSE_PROJECT_NAME" in centraldsp-ci-stand-*) ;; *) echo "::error::project name must start with centraldsp-ci-stand-"; exit 1 ;; esac
+          test ! -e .env || { echo "::error::.env must not exist on the stand"; exit 1; }
+          mkdir -p /tmp/zap-reports /tmp/stand-private
+          chmod 700 /tmp/stand-private
+          cp ops/testing/zap/excluded_routes.txt /tmp/zap-reports/
+      - name: "Selftest набора проверок (включая вердикт ZAP на плохих данных)"
+        run: |
+          pip install --require-hashes --no-deps --only-binary=:all: -r backend/requirements.lock
+          python ops/testing/selftest.py
+          python ops/testing/stand_caddy.py --help >/dev/null
+          CENTRALDSP_TEST_MODE=1 python ops/testing/stand_caddy.py --make-controls ops/tests/caddy-generated
+      - name: "Образ ZAP (по digest)"
+        run: docker pull --quiet "$ZAP_IMAGE"
+      - name: "Негативный контроль: ZAP обязан найти заведомо плохой эндпоинт и не ходить по исключениям"
+        run: |
+          python ops/testing/zap/bad_target.py 18999 /tmp/zap-reports/control-access.log &
+          server=$!
+          sleep 1
+          wrk="$(mktemp -d)"; chmod 777 "$wrk"
+          cp ops/testing/zap/hook.py ops/testing/zap/excluded_routes.txt "$wrk/"
+          echo / > "$wrk/seeds.txt"
+          code=0
+          docker run --rm --network host -v "$wrk:/zap/wrk:rw" "$ZAP_IMAGE" \
+            zap-baseline.py -t http://127.0.0.1:18999 -J report.json -r report.html --hook=/zap/wrk/hook.py -z "-silent" || code=$?
+          kill "$server"
+          cp "$wrk/report.json" /tmp/zap-reports/control.json || true
+          cp "$wrk/report.html" /tmp/zap-reports/control.html || true
+          python ops/testing/zap/verdict.py --title "Негативный контроль" --wrk "$wrk" \
+            --access-log /tmp/zap-reports/control-access.log --excluded ops/testing/zap/excluded_routes.txt \
+            --zap-exit "$code" --expect-fail-rule 10062 --must-visit /page2 \
+            --json-out /tmp/zap-reports/control-verdict.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: "Стенд: сборка и запуск из исходников (loopback)"
+        id: up
+        run: |
+          docker compose up -d --build --wait --wait-timeout 300 postgres redis backend scheduler bidder-go frontend caddy
+          CENTRALDSP_TEST_MODE=1 python ops/testing/seed_stand.py \
+            --api-url http://127.0.0.1:18000 --allow-host 127.0.0.1 \
+            --run-id "$STAND_RUN_ID" --out /tmp/stand-private/stand.json
+      - name: "ZAP baseline: без сессии и с сессией admin стенда"
+        run: |
+          curl -fsS -c /tmp/stand-private/cookies -H 'Origin: http://127.0.0.1:18000' -H 'Content-Type: application/json' \
+            -d "{\"email\":\"stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev\",\"password\":\"Stand-Seed-Pass-2026!\"}" \
+            http://127.0.0.1:18000/auth/login >/dev/null
+          session="$(awk '$6=="cdsp_session"{print $7}' /tmp/stand-private/cookies)"
+          test -n "$session"
+          echo "::add-mask::$session"
+          campaign="$(python -c 'import json;print(json.load(open("/tmp/stand-private/stand.json"))["campaign_id"])')"
+          failed=0
+          for mode in public auth; do
+            wrk="$(mktemp -d)"; chmod 777 "$wrk"
+            cp ops/testing/zap/hook.py ops/testing/zap/excluded_routes.txt "$wrk/"
+            grep -v '^#' "ops/testing/zap/seeds_$mode.txt" | sed "s/__CAMPAIGN_ID__/$campaign/g" > "$wrk/seeds.txt"
+            opts="-silent"
+            extra=()
+            if [ "$mode" = auth ]; then
+              opts="$opts -config replacer.full_list(0).description=auth -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Cookie -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=cdsp_session=$session"
+              extra=(--require-ok /api/auth/me --require-ok /api/campaigns)
+            fi
+            since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            sleep 1
+            code=0
+            docker run --rm --network host --add-host "$ZAP_HOST:127.0.0.1" -v "$wrk:/zap/wrk:rw" "$ZAP_IMAGE" \
+              zap-baseline.py -t "http://$ZAP_HOST:18080" -J report.json -r report.html --hook=/zap/wrk/hook.py -z "$opts" \
+              > "/tmp/stand-private/zap-$mode.log" 2>&1 || code=$?
+            sed "s/$session/[session]/g" "/tmp/stand-private/zap-$mode.log" | tail -60
+            docker compose logs --no-log-prefix --no-color --since "$since" caddy > "/tmp/zap-reports/$mode-access.log"
+            cp "$wrk/report.json" "/tmp/zap-reports/$mode.json" || true
+            cp "$wrk/report.html" "/tmp/zap-reports/$mode.html" || true
+            python ops/testing/zap/verdict.py --title "Стенд, $mode" --wrk "$wrk" \
+              --access-log "/tmp/zap-reports/$mode-access.log" --excluded ops/testing/zap/excluded_routes.txt \
+              --zap-exit "$code" "${extra[@]}" \
+              --json-out "/tmp/zap-reports/$mode-verdict.json" | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
+          done
+          if grep -rlF "$session" /tmp/zap-reports; then
+            grep -rlF "$session" /tmp/zap-reports | xargs rm -f
+            echo "::error::сессия стенда попала в отчёт, файл удалён из артефакта"; exit 1
+          fi
+          exit "$failed"
+      - name: "Исключённые маршруты (в отчёт)"
+        if: always()
+        run: |
+          { echo; echo '#### Исключённые маршруты'; echo '```'; grep -v '^#' ops/testing/zap/excluded_routes.txt; echo '```'
+            echo "Пройденное здесь = 🟡 (стенд Actions, не целевой)."; } >> "$GITHUB_STEP_SUMMARY"
+      - name: "Upload reports"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-reports
+          path: /tmp/zap-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: "Remove stack"
+        if: always()
+        run: docker compose down -v --remove-orphans || true

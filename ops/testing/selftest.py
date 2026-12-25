@@ -590,5 +590,49 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(IMPLEMENTED_IDS <= set(ids), IMPLEMENTED_IDS - set(ids))
 
 
+class ZapVerdictTests(unittest.TestCase):
+    """ACC-10: вердикт обязан падать на High, исключённом маршруте, POST, пустом прогоне и без hook."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "zap"))
+        import verdict
+        cls.v = verdict
+        cls.patterns = verdict.load_patterns(Path(__file__).resolve().parent / "zap" / "excluded_routes.txt")
+
+    def run_eval(self, risk="2", requests=(("GET", "/a", 200),), marker=True, exit_code=2, require_ok=()):
+        report = {"site": [{"alerts": [{"pluginid": "1", "riskcode": risk, "name": "x", "instances": [{"uri": "u"}]}]}]}
+        hook = {"excluded": self.patterns, "seeds": ["/a"], "post_form": "false"} if marker else None
+        return self.v.evaluate(report, hook, list(requests), self.patterns, exit_code, list(require_ok))
+
+    def test_clean_run_passes_and_counts_levels(self):
+        result = self.run_eval()
+        self.assertEqual(result["status"], "PASS", result["problems"])
+        self.assertEqual(result["counts"]["Medium"], 1)
+
+    def test_bad_data_fails(self):
+        for name, kwargs in {
+            "high": {"risk": "3"},
+            "excluded": {"requests": [("GET", "/a", 200), ("GET", "/api/rtb/win?bid=1", 200)]},
+            "cron": {"requests": [("GET", "/a", 200), ("GET", "/api/cron/reset-daily", 404)]},
+            "optout": {"requests": [("GET", "/a", 200), ("GET", "/sync/optout", 200)]},
+            "post": {"requests": [("GET", "/a", 200), ("POST", "/api/users", 201)]},
+            "delete": {"requests": [("GET", "/a", 200), ("DELETE", "/api/campaigns/1", 200)]},
+            "seed_missed": {"requests": [("GET", "/b", 200)]},
+            "empty_log": {"requests": []},
+            "no_hook": {"marker": False},
+            "zap_fail": {"exit_code": 1},
+            "zap_error": {"exit_code": 3},
+            "no_session": {"require_ok": ["/api/auth/me"]},
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_eval(**kwargs)["status"], "FAIL")
+
+    def test_allowed_routes_are_not_excluded(self):
+        for path in ("/api/users", "/api/users/me/markup", "/api/auth/me", "/api/billing/summary", "/rtb-test"):
+            with self.subTest(path):
+                self.assertEqual(self.run_eval(requests=[("GET", "/a", 200), ("GET", path, 200)])["status"], "PASS")
+
+
 if __name__ == "__main__":
     unittest.main()

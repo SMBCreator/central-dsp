@@ -1,0 +1,9 @@
+# Стартовые GET без сессии. Пути /share/... не добавлять: Caddy вырезает токен из uri в логе.
+/
+/login
+/register
+/robots.txt
+/api/health
+/api/ready
+/api/settings/public
+/api/auth/me
