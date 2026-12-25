@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report import CONFIG, EXIT_CODES, FAIL, NOT_TESTED, PASS, Result, dump, overall  # noqa: E402
 from sched_judges import (judge_expired, judge_held_without_scheduler, judge_late_burl,  # noqa: E402
                           judge_single_run)
-from stand_events import CLEAR_COST, CLEAR_CPM, STAND_NOTE, Stand, ev, guard, wait_drain  # noqa: E402
+from stand_events import CLEAR_COST, CLEAR_CPM, STAND_NOTE, Stand, ev, guard, http, wait_drain  # noqa: E402
 
 JOB = "id_sync_purge"
 ROUNDS = 5
@@ -73,9 +73,12 @@ def trigger(st: Stand, contend: bool) -> int:
         st.q(sql, JOB)
 
         def waiting() -> int:
+            # Тик начинается с INSERT (ensure_seed), поэтому реплика встаёт в очередь на таблицу раньше захвата:
+            # считаем разные контейнеры, ждущие блокировку scheduled_jobs, а не конкретный запрос.
             st.q("SELECT pg_stat_clear_snapshot()")
-            return int(st.val("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-                              "AND query LIKE '%SET locked_at = now(), locked_by%' AND pid <> pg_backend_pid()"))
+            return int(st.val("SELECT count(DISTINCT a.client_addr) FROM pg_locks l JOIN pg_stat_activity a USING (pid) "
+                              "WHERE l.relation = 'scheduled_jobs'::regclass AND NOT l.granted "
+                              "AND a.pid <> pg_backend_pid()"))
 
         wait_for(lambda: waiting() >= 2, 40, 1)
         contenders = waiting()
@@ -123,12 +126,59 @@ def sch02(st: Stand) -> list[Result]:
         compose("up", "-d", "--no-deps", "--no-recreate", "--scale", "scheduler=1", "scheduler")
 
 
+def bidder_counters(st: Stand) -> list[dict]:
+    """Счётчики отказов каждой реплики bidder: для разбора 204 (F-15)."""
+    out = []
+    for base in st.a.bidder:
+        code, body, _ = http("GET", f"{base}/metrics")
+        values = {}
+        for line in body.decode(errors="replace").splitlines() if code == 200 else []:
+            if line.startswith("bidder_") and any(k in line for k in ("no_bid", "reject", "prefilter", "feed")):
+                name, _, value = line.rpartition(" ")
+                values[name] = float(value)
+        out.append(values)
+    return out
+
+
+def can_bid(st: Stand) -> bool:
+    try:
+        st.bid("A", test=1)
+        return True
+    except RuntimeError:
+        return False
+
+
+def diagnose_no_bid(st: Stand, limit: int = 600) -> list[Result]:
+    """Если партнёр A получает 204 (открытая F-15), это отдельный FAIL с причинами; затем ждём восстановления."""
+    before = bidder_counters(st)
+    if can_bid(st) and can_bid(st):
+        return []
+    started = time.time()
+    for _ in range(5):
+        can_bid(st)
+    delta = [{k: v - b.get(k, 0) for k, v in a.items() if v != b.get(k, 0)} for a, b in zip(bidder_counters(st), before)]
+    keys = {k: st.r.get(k) for pattern in ("res:*", "avail:*") for k in st.r.scan_iter(pattern, count=500)
+            if st.r.type(k) == "string"}
+    queues = {k: st.r.zcard(k) for k in ("pending:bids", "pending:burl")}
+    recovered = wait_for(lambda: can_bid(st), limit, 15)
+    waited = round(time.time() - started)
+    return [Result("F-15", FAIL,
+                   f"{STAND_NOTE}: bidder отвечает 204 после STA-02 (SIGKILL backend); "
+                   + (f"200 вернулся через {waited} с" if recovered else f"200 не вернулся за {waited} с")
+                   + f"; прирост счётчиков реплик {delta}; очереди {queues}",
+                   ev(delta=delta, redis=keys, queues=queues, recovered=recovered, waited_s=waited))]
+
+
 def late_burl(st: Stand) -> list[Result]:
     def others_due() -> int:
         return st.r.zcount("pending:burl", "-inf", time.time() + 240)
 
     if not wait_drain(st) or not wait_for(lambda: others_due() == 0, 30):
         return [Result("MON-13", NOT_TESTED, "чужие резервы истекают в окне сценария: дельта неточна")]
+
+    finding = diagnose_no_bid(st)
+    if finding and not can_bid(st):
+        return finding + [Result("MON-13", NOT_TESTED, "bidder так и не вернул ставку (F-15)")]
 
     res0 = st.reserved()
     bid = st.bid("A")
@@ -140,7 +190,7 @@ def late_burl(st: Stand) -> list[Result]:
         return st.r.zscore("pending:burl", bid["id"]) is not None
 
     if code != 200 or not in_burl_queue() or st.spend(bid["id"])[0]:
-        return [Result("MON-13", FAIL, f"после nurl бид не в pending:burl или уже списан (код {code})")]
+        return finding + [Result("MON-13", FAIL, f"после nurl бид не в pending:burl или уже списан (код {code})")]
 
     compose("stop", "scheduler")
     try:
@@ -175,7 +225,7 @@ def late_burl(st: Stand) -> list[Result]:
         problems.append(f"nurl не удержал резерв: {res_bid}")
     if control_late is not False:
         problems.append(f"контроль: burl вовремя вернул late={control_late}")
-    return [Result("MON-13", PASS if not problems else FAIL,
+    return finding + [Result("MON-13", PASS if not problems else FAIL,
                    f"{STAND_NOTE}: поздний burl. Без scheduler 75 с бид остаётся в pending:burl, резерв {held['reserve_held']}; "
                    f"после старта scheduler win_expired {expired['expired_events']}, резерв {expired['reserve_left']}, "
                    f"списаний {expired['spend_n']}; поздний burl ×2: late={late['late']}, списаний {n} на {spent}, "
