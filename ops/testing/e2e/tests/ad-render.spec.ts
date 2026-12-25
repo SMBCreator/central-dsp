@@ -74,6 +74,8 @@ async function clickThrough(page: import('@playwright/test').Page, marker: strin
 test('CRE-04: баннер отображается в браузере, клик ведёт на landing', async ({ context }, testInfo) => {
   const { cr, file, marker } = await newCreative({})
   const { bid } = (await bidWith(stand, marker))!
+  // Подписка до загрузки страницы: adm сам шлёт маячок через 1 с видимости, и тест не должен заканчиваться, пока запрос в полёте (F-21).
+  const viewBeacon = context.waitForEvent('response', (r) => new URL(r.url()).pathname === '/api/rtb/view')
   const { page, blocked, backendLog } = await render(context, bid.adm)
 
   const img = page.locator(`img[src*="${marker}"]`)
@@ -82,6 +84,7 @@ test('CRE-04: баннер отображается в браузере, кли�
   expect(size, 'картинка реально декодирована браузером').toEqual({ w: 300, h: 250, ok: true })
   expect(file.width).toBe(300)
   await testInfo.attach('banner', { body: await page.screenshot(), contentType: 'image/png' })
+  expect((await viewBeacon).status(), 'маячок viewability /api/rtb/view должен получить 200').toBe(200)
 
   const popup = await clickThrough(page, marker, blocked, bid.adm, backendLog)
   const landing = new URL(popup.url())
