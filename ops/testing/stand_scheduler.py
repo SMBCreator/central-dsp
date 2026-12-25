@@ -149,6 +149,11 @@ def can_bid(st: Stand) -> bool:
         return False
 
 
+def plain(value):
+    """Decimal во вложенных evidence -> строка: иначе report.dump обрывает JSON на середине."""
+    return json.loads(json.dumps(value, default=str))
+
+
 def campaign_state(st: Stand) -> dict:
     """Что видят БД и фид про кампанию стенда: статусы креативов и число её кандидатов в фиде."""
     statuses = {r["status"]: r["n"] for r in st.q(
@@ -262,7 +267,7 @@ def late_burl(st: Stand) -> list[Result]:
                    f"списаний {expired['spend_n']}; поздний burl ×2: late={late['late']}, списаний {n} на {spent}, "
                    f"ledger +{late['ledger_delta']}, резерв {late['reserve_left']}; контроль вовремя: late={control_late}"
                    + (f"; {problems}" if problems else ""),
-                   ev(held=held, expired=expired, late=late, control_late=control_late))]
+                   plain({"held": held, "expired": expired, "late": late, "control_late": control_late}))]
 
 
 SCENARIOS = (sch02, late_burl)
