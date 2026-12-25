@@ -155,7 +155,7 @@ jobs:
           export E2E_ADMIN_EMAIL="stand-admin-${STAND_RUN_ID}@stand.centraldsp.dev" E2E_ADMIN_PASSWORD='Stand-Seed-Pass-2026!' E2E_INTERNAL_TOKEN="$RTB_API_TOKEN"
           export E2E_ARTIFACTS=/tmp/stand-reports/e2e-f21-artifacts
           E2E_JSON_OUT=/tmp/stand-reports/e2e-f21-slow.json E2E_VIEW_DELAY_MS=8000 E2E_LANDING_DELAY_MS=1500 \
-            npx playwright test ad-render.spec.ts -g CRE-04
+            npx playwright test ad-render.spec.ts -g 'CRE-04|MAC-06|MAC-12'
           if E2E_JSON_OUT=/tmp/stand-reports/e2e-f21-fault.json E2E_VIEW_STATUS=500 \
             npx playwright test ad-render.spec.ts -g CRE-04 > /tmp/stand-reports/e2e-f21-fault.log 2>&1; then
             echo "::error::CRE-04 прошёл при статусе 500 у /api/rtb/view"; exit 1
