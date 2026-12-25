@@ -1,0 +1,18 @@
+# ACC-10: маршруты с побочными эффектами. Регулярное выражение на путь с query (fullmatch).
+# Синтаксис общий для Java (ZAP spider) и Python (проверка access-лога).
+# Кроме этого списка verdict.py валит прогон при ЛЮБОМ POST/PUT/PATCH/DELETE.
+
+# Торги и billable-callback'и: win, burl, imp, view, vevent, click, loss, bid
+/(api/)?rtb/.*
+# ID sync и opt-out меняют состояние GET-запросом
+/(api/)?sync(/.*)?
+# Cron-задачи запускаются GET-запросом
+/api/cron(/.*)?
+# Сессия, регистрация, смена пароля
+/api/auth/(logout|login|register|change-password)([/?].*)?
+# Баланс
+/api/billing/(deposit|adjust)([/?].*)?
+# Создание, изменение и удаление пользователей
+/api/users/(?!me/).+
+# Ручной запуск задач планировщика
+/api/scheduler/jobs/[^/]+/run([/?].*)?

@@ -71,6 +71,11 @@ PASS не ставится без контракта SSP), DEP-07 (схема, �
 Нагрузка (N) и аварии (O) в workflow не запускаются; Playwright и k6 добавляются отдельными PR.
 Что можно проверить только на сервере: `docs/audit/HANDOFF.md`, раздел 7.1.
 
+## ZAP baseline (`.github/workflows/zap-baseline.yml`, ACC-10)
+
+Пассивный скан локального стенда. Исключения: `ops/testing/zap/excluded_routes.txt`, стартовые URL: `seeds_*.txt`,
+вердикт: `verdict.py` (High = FAIL, только GET), негативный контроль: `bad_target.py`.
+
 ## Коды выхода
 
 | exit | Значение |
