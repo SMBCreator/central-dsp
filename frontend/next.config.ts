@@ -37,6 +37,7 @@ const securityHeaders = [
 ]
 
 const nextConfig: NextConfig = {
+  poweredByHeader: false,
   // ignoreBuildErrors снят (R6): tsc --noEmit чист, ошибки типов теперь валят сборку.
   async headers() {
     return [{ source: '/(.*)', headers: securityHeaders }]

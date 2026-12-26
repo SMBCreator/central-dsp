@@ -587,4 +587,21 @@
 
 | ID | Пункт | Получено | Уровень | Статус |
 |---|---|---|---|---|
-| F-23 | ACC-10 | ZAP на стенде: (1) Medium 10038: на страницах кабинета нет enforcing `Content-Security-Policy`, есть только Report-Only; (2) Low 10037: заголовок `X-Powered-By` от frontend; (3) Low 2: private IP в ответе `/api/audit/log` (виден admin; на стенде это адреса сети Docker); (4) Low 10096: Unix timestamp в JS-чанке (похоже на ложное срабатывание, отдельно не разбиралось) | Medium/Low | ⬜ открыта; Medium (CSP) временно в списке допустимых ACC-10, в сводке прогона помечается как открытая |
+| F-23 | ACC-10 | ZAP на стенде: (1) Medium 10038: на страницах кабинета нет enforcing `Content-Security-Policy`, есть только Report-Only; (2) Low 10037: заголовок `X-Powered-By` от frontend; (3) Low 2: private IP в ответе `/api/audit/log` (виден admin; на стенде это адреса сети Docker); (4) Low 10096: Unix timestamp в JS-чанке (похоже на ложное срабатывание, отдельно не разбиралось) | Medium/Low | ⬜ открыта: (2) `X-Powered-By` убирает fix-PR `fix/F-23-powered-by-zap-triggers` (на ревью); (1) CSP - до публичного HTTPS (оценка ниже), Medium временно в списке допустимых ACC-10 |
+
+### Оценка F-23: enforcing CSP (2026-12-25, до публичного HTTPS)
+
+**Что есть.** `frontend/next.config.ts` отдаёт `Content-Security-Policy-Report-Only`; `report-uri`/`report-to` не настроены, поэтому **отчётов о нарушениях никто не собирает**, они видны только в консоли браузера.
+
+**Что нужно кабинету.** Скрипты: свои чанки, инлайновые hydration-скрипты Next.js и инлайновая тема в `app/layout.tsx`. Стили: свои и инлайновые. Картинки: `https:` (креативы партнёров), `data:`, `blob:`. `connect-src` только свой origin. Фреймы: `srcdoc` превью HTML5. Всё это текущая политика уже разрешает.
+
+**Замер.** Локально `next build` + `next start` с демо-данными (`ALLOW_MOCK_FALLBACK=1`), Chrome, внешние хосты закрыты: 28 маршрутов, нарушений 0. Не проверено: модальные окна и мастера (клики не выполнялись), реальные данные и креативы, `/share/<настоящий token>`.
+
+**Риски включения.**
+1. Превью HTML5-креатива (`<iframe srcdoc sandbox="allow-scripts">`) наследует политику страницы: внешний скрипт внутри превью блокируется (проверено тем же замером: `script-src-elem`). Модератор увидит сломанный креатив и может принять неверное решение.
+2. `next dev` и превью v0 используют `eval`: enforcing-политику нужно включать только в production.
+3. 30 из 33 маршрутов сборки пререндерятся статически. Nonce требует `proxy.ts` и динамический рендер всех страниц; без nonce остаётся `'unsafe-inline'`, и CSP слабо защищает от XSS (но ограничивает внешние источники, `object`, `form-action`, фреймы).
+
+**Объём (без nonce):** решить политику превью HTML5 (отдельный sandbox-origin или отдельный route со своей CSP); включить ключ `Content-Security-Policy` только в production; тест на стенде, проходящий страницы и модальные окна и падающий на `securitypolicyviolation`; убрать Medium 10038 из `allowed_findings.txt`. **С nonce** дополнительно: `proxy.ts`, динамический рендер, проверка производительности.
+
+**Триггеры ZAP.** В fix-PR добавлены `frontend/**`, `backend/http_hardening.py`, `backend/main.py`, `compose.yml`. Расписание не добавлено: `schedule` работает только на ветке по умолчанию (`main`), где этого workflow нет.

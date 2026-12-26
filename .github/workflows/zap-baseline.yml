@@ -11,6 +11,10 @@ on:
       - ".github/workflows/zap-baseline.yml"
       - "ops/testing/zap/**"
       - "Caddyfile"
+      - "compose.yml"
+      - "frontend/**"
+      - "backend/http_hardening.py"
+      - "backend/main.py"
 
 permissions:
   contents: read
