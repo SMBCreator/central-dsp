@@ -348,12 +348,16 @@ def gets_bid(st) -> bool:
         return False
 
 
+def archive_creatives(api, campaign_id) -> None:
+    for c in api.call("GET", f"/creatives?campaign_id={campaign_id}"):
+        if c["status"] != "archived":
+            api.call("PATCH", f"/creatives/{c['id']}", {"status": "archived"})
+
+
 def retire_shared_campaign(st, api, a) -> Result:
     """F-24, негативный контроль: кампания засева выводится из торгов так же, как в E2E (архив креативов),
     и фид перечитывается сразу, чтобы STA не могли держаться на старом снимке. Дальше она обязана давать 204."""
-    for c in api.call("GET", f"/creatives?campaign_id={st.campaign_id}"):
-        if c["status"] != "archived":
-            api.call("PATCH", f"/creatives/{c['id']}", {"status": "archived"})
+    archive_creatives(api, st.campaign_id)
     reload_feeds(a)
     silent = not gets_bid(st) and not gets_bid(st)
     return Result("F-24", PASS if silent else FAIL,
@@ -399,12 +403,14 @@ def main(argv=None):
     want = lambda n: not a.only or n in a.only  # noqa: E731
     st = Stand(a, json.loads(Path(a.stand_file).read_text()))
     results = []
+    own = None
     try:
         admin = Api(a.backend[0])
         admin.call("POST", "/auth/login", {"email": a.admin_email, "password": a.admin_password})
         results.append(retire_shared_campaign(st, admin, a))
         st.close()
-        st = Stand(a, own_stand(a))
+        own = own_stand(a)
+        st = Stand(a, own)
         reload_feeds(a)
         if not ready(st):
             raise SystemExit("своя кампания STA не получает ставку за 35 с после reload")
@@ -426,6 +432,15 @@ def main(argv=None):
             st.close()
         except Exception:  # noqa: BLE001
             pass
+        if own:
+            # Своя кампания не должна остаться в торгах: иначе она выигрывает ставки следующих шагов стенда.
+            try:
+                admin = Api(a.backend[0])
+                admin.call("POST", "/auth/login", {"email": a.admin_email, "password": a.admin_password})
+                archive_creatives(admin, own["campaign_id"])
+                reload_feeds(a)
+            except (Exception, SystemExit) as e:  # noqa: BLE001 - Api.call бросает SystemExit
+                results.append(Result("F-24", FAIL, f"{STAND_NOTE}: своя кампания STA не выведена из торгов: {e}"))
     verdict = overall(results)
     for r in results:
         print(f"{r.status:11} {r.id:7} {r.detail}")
