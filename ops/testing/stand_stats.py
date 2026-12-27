@@ -159,8 +159,12 @@ def sta02(st):
         sender = Sender(st, total=260)
         with Monitor(st.r) as mon:
             sender.start()
-            while sender.sent() < 60:
+            while sender.sent() < 60 and any(t.is_alive() for t in sender.threads):
                 time.sleep(0.2)
+            if sender.sent() < 60:
+                sender.join()
+                return [Result("STA-02", FAIL, f"{STAND_NOTE}: поток ставок не пошёл: принято {sender.sent()} из 260, "
+                                               f"ошибки {dict(sender.errors.most_common(3))}")]
             if mode == "restart":
                 dc("restart", "backend")
             else:
