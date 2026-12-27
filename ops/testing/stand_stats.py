@@ -11,6 +11,9 @@
 Рвёт сервисы стенда, поэтому только на проекте COMPOSE_PROJECT_NAME=centraldsp-ci-stand-* и только
 loopback. Запускать ПОСЛЕДНИМ среди проверок стенда (после него backend/postgres подняты заново).
 
+Кампанию засева не использует (F-24): после E2E у неё нет активных креативов. Выводит её из торгов и
+засевает на каждый запуск свою (own_stand), поэтому результат не зависит от порядка шагов и снимка фида.
+
     CENTRALDSP_TEST_MODE=1 CDSP_STAND_TEST0=1 python ops/testing/stand_stats.py --stand-file ... --dsn ... \\
         --redis ... --bidder ... --backend http://127.0.0.1:18000 --admin-email ... --admin-password ... \\
         --run-id ... --json-out stats.json
@@ -33,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report import CONFIG, EXIT_CODES, FAIL, NOT_TESTED, PASS, Result, dump, overall  # noqa: E402
 from sta_judges import judge_outage, judge_restart, judge_three_way  # noqa: E402
 from stand_events import CLEAR_COST, STAND_NOTE, Stand, ev, guard, http  # noqa: E402
-from seed_stand import Api, PW  # noqa: E402
+from seed_stand import Api, PW, seed  # noqa: E402
 
 import asyncpg  # noqa: E402
 
@@ -354,6 +357,21 @@ def retire_shared_campaign(st, api, a) -> Result:
                   + ("204" if silent else "всё ещё получает ставку, контроль недействителен"))
 
 
+def own_stand(a) -> dict:
+    """F-24: свой рекламодатель, кампания, креатив и партнёры на этот запуск (тот же seed(), что у засева).
+    Токены партнёров остаются только в памяти процесса."""
+    return seed(Api(a.backend[0]), f"{a.run_id}o{int(time.time())}", a.admin_email, a.admin_password)
+
+
+def ready(st, timeout=35) -> bool:
+    deadline = time.time() + timeout
+    while not gets_bid(st):
+        if time.time() > deadline:
+            return False
+        time.sleep(2)
+    return True
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--stand-file", required=True)
@@ -381,6 +399,11 @@ def main(argv=None):
         admin = Api(a.backend[0])
         admin.call("POST", "/auth/login", {"email": a.admin_email, "password": a.admin_password})
         results.append(retire_shared_campaign(st, admin, a))
+        st.close()
+        st = Stand(a, own_stand(a))
+        reload_feeds(a)
+        if not ready(st):
+            raise SystemExit("своя кампания STA не получает ставку за 35 с после reload")
         for name, fn in (("sta08", lambda: sta08(st, a)), ("sta05", lambda: sta05(st, a.dsn, a=a)),
                          ("sta02", lambda: sta02(st))):
             if not want(name):
