@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report import CONFIG, EXIT_CODES, FAIL, NOT_TESTED, PASS, Result, dump, overall  # noqa: E402
 from sta_judges import judge_outage, judge_restart, judge_three_way  # noqa: E402
-from stand_events import CLEAR_COST, STAND_NOTE, Stand, ev, guard  # noqa: E402
+from stand_events import CLEAR_COST, STAND_NOTE, Stand, ev, guard, http  # noqa: E402
 from seed_stand import Api, PW  # noqa: E402
 
 import asyncpg  # noqa: E402
@@ -325,6 +325,35 @@ def sta08(st, a):
                       issues=issues))]
 
 
+def reload_feeds(a) -> None:
+    for base in a.bidder:
+        code, body, _ = http("POST", f"{base}/internal/feed/reload",
+                             headers={"X-CentralDSP-Internal-Check": os.environ["RTB_API_TOKEN"]})
+        if code != 200:
+            raise RuntimeError(f"feed reload на {base}: HTTP {code} {body[:120]!r}")
+
+
+def gets_bid(st) -> bool:
+    try:
+        st.bid("A", test=1)
+        return True
+    except RuntimeError:
+        return False
+
+
+def retire_shared_campaign(st, api, a) -> Result:
+    """F-24, негативный контроль: кампания засева выводится из торгов так же, как в E2E (архив креативов),
+    и фид перечитывается сразу, чтобы STA не могли держаться на старом снимке. Дальше она обязана давать 204."""
+    for c in api.call("GET", f"/creatives?campaign_id={st.campaign_id}"):
+        if c["status"] != "archived":
+            api.call("PATCH", f"/creatives/{c['id']}", {"status": "archived"})
+    reload_feeds(a)
+    silent = not gets_bid(st) and not gets_bid(st)
+    return Result("F-24", PASS if silent else FAIL,
+                  f"{STAND_NOTE}: кампания засева без активных креативов после reload фида: "
+                  + ("204" if silent else "всё ещё получает ставку, контроль недействителен"))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--stand-file", required=True)
@@ -349,6 +378,9 @@ def main(argv=None):
     st = Stand(a, json.loads(Path(a.stand_file).read_text()))
     results = []
     try:
+        admin = Api(a.backend[0])
+        admin.call("POST", "/auth/login", {"email": a.admin_email, "password": a.admin_password})
+        results.append(retire_shared_campaign(st, admin, a))
         for name, fn in (("sta08", lambda: sta08(st, a)), ("sta05", lambda: sta05(st, a.dsn, a=a)),
                          ("sta02", lambda: sta02(st))):
             if not want(name):
