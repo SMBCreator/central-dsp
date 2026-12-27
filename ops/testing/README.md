@@ -89,3 +89,7 @@ PASS не ставится без контракта SSP), DEP-07 (схема, �
 
 Callback-сценарии (win/burl/loss, дубли, подпись), деньги на `test=0` в изолированном стенде, k6-профили,
 Playwright для кабинета. Каждый добавляется вместе с записью в `IMPLEMENTED_IDS` и тестом в `selftest.py`.
+
+## Реестр проверок (AUT-01)
+
+`checklist.yml`: каждый ID плана `docs/audit/pre_ssp_test_audit.md` имеет ссылку на тест или явный `NOT TESTED`.
