@@ -11,6 +11,9 @@
 Рвёт сервисы стенда, поэтому только на проекте COMPOSE_PROJECT_NAME=centraldsp-ci-stand-* и только
 loopback. Запускать ПОСЛЕДНИМ среди проверок стенда (после него backend/postgres подняты заново).
 
+Кампанию засева не использует (F-24): после E2E у неё нет активных креативов. Выводит её из торгов и
+засевает на каждый запуск свою (own_stand), поэтому результат не зависит от порядка шагов и снимка фида.
+
     CENTRALDSP_TEST_MODE=1 CDSP_STAND_TEST0=1 python ops/testing/stand_stats.py --stand-file ... --dsn ... \\
         --redis ... --bidder ... --backend http://127.0.0.1:18000 --admin-email ... --admin-password ... \\
         --run-id ... --json-out stats.json
@@ -32,8 +35,8 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report import CONFIG, EXIT_CODES, FAIL, NOT_TESTED, PASS, Result, dump, overall  # noqa: E402
 from sta_judges import judge_outage, judge_restart, judge_three_way  # noqa: E402
-from stand_events import CLEAR_COST, STAND_NOTE, Stand, ev, guard  # noqa: E402
-from seed_stand import Api, PW  # noqa: E402
+from stand_events import CLEAR_COST, STAND_NOTE, Stand, ev, guard, http  # noqa: E402
+from seed_stand import Api, PW, seed  # noqa: E402
 
 import asyncpg  # noqa: E402
 
@@ -159,8 +162,12 @@ def sta02(st):
         sender = Sender(st, total=260)
         with Monitor(st.r) as mon:
             sender.start()
-            while sender.sent() < 60:
+            while sender.sent() < 60 and any(t.is_alive() for t in sender.threads):
                 time.sleep(0.2)
+            if sender.sent() < 60:
+                sender.join()
+                return [Result("STA-02", FAIL, f"{STAND_NOTE}: поток ставок не пошёл: принято {sender.sent()} из 260, "
+                                               f"ошибки {dict(sender.errors.most_common(3))}")]
             if mode == "restart":
                 dc("restart", "backend")
             else:
@@ -325,6 +332,54 @@ def sta08(st, a):
                       issues=issues))]
 
 
+def reload_feeds(a) -> None:
+    for base in a.bidder:
+        code, body, _ = http("POST", f"{base}/internal/feed/reload",
+                             headers={"X-CentralDSP-Internal-Check": os.environ["RTB_API_TOKEN"]})
+        if code != 200:
+            raise RuntimeError(f"feed reload на {base}: HTTP {code} {body[:120]!r}")
+
+
+def gets_bid(st) -> bool:
+    try:
+        st.bid("A", test=1)
+        return True
+    except RuntimeError:
+        return False
+
+
+def archive_creatives(api, campaign_id) -> None:
+    for c in api.call("GET", f"/creatives?campaign_id={campaign_id}"):
+        if c["status"] != "archived":
+            api.call("PATCH", f"/creatives/{c['id']}", {"status": "archived"})
+
+
+def retire_shared_campaign(st, api, a) -> Result:
+    """F-24, негативный контроль: кампания засева выводится из торгов так же, как в E2E (архив креативов),
+    и фид перечитывается сразу, чтобы STA не могли держаться на старом снимке. Дальше она обязана давать 204."""
+    archive_creatives(api, st.campaign_id)
+    reload_feeds(a)
+    silent = not gets_bid(st) and not gets_bid(st)
+    return Result("F-24", PASS if silent else FAIL,
+                  f"{STAND_NOTE}: кампания засева без активных креативов после reload фида: "
+                  + ("204" if silent else "всё ещё получает ставку, контроль недействителен"))
+
+
+def own_stand(a) -> dict:
+    """F-24: свой рекламодатель, кампания, креатив и партнёры на этот запуск (тот же seed(), что у засева).
+    Токены партнёров остаются только в памяти процесса."""
+    return seed(Api(a.backend[0]), f"{a.run_id}o{int(time.time())}", a.admin_email, a.admin_password)
+
+
+def ready(st, timeout=35) -> bool:
+    deadline = time.time() + timeout
+    while not gets_bid(st):
+        if time.time() > deadline:
+            return False
+        time.sleep(2)
+    return True
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--stand-file", required=True)
@@ -348,7 +403,17 @@ def main(argv=None):
     want = lambda n: not a.only or n in a.only  # noqa: E731
     st = Stand(a, json.loads(Path(a.stand_file).read_text()))
     results = []
+    own = None
     try:
+        admin = Api(a.backend[0])
+        admin.call("POST", "/auth/login", {"email": a.admin_email, "password": a.admin_password})
+        results.append(retire_shared_campaign(st, admin, a))
+        st.close()
+        own = own_stand(a)
+        st = Stand(a, own)
+        reload_feeds(a)
+        if not ready(st):
+            raise SystemExit("своя кампания STA не получает ставку за 35 с после reload")
         for name, fn in (("sta08", lambda: sta08(st, a)), ("sta05", lambda: sta05(st, a.dsn, a=a)),
                          ("sta02", lambda: sta02(st))):
             if not want(name):
@@ -367,6 +432,15 @@ def main(argv=None):
             st.close()
         except Exception:  # noqa: BLE001
             pass
+        if own:
+            # Своя кампания не должна остаться в торгах: иначе она выигрывает ставки следующих шагов стенда.
+            try:
+                admin = Api(a.backend[0])
+                admin.call("POST", "/auth/login", {"email": a.admin_email, "password": a.admin_password})
+                archive_creatives(admin, own["campaign_id"])
+                reload_feeds(a)
+            except (Exception, SystemExit) as e:  # noqa: BLE001 - Api.call бросает SystemExit
+                results.append(Result("F-24", FAIL, f"{STAND_NOTE}: своя кампания STA не выведена из торгов: {e}"))
     verdict = overall(results)
     for r in results:
         print(f"{r.status:11} {r.id:7} {r.detail}")
